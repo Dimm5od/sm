@@ -1319,17 +1319,17 @@ async function doLogin(passphrase, doNotSave = false) {
         }
     }
 
-    // проверим и покажем предложение создать бекап, если есть данные
-    if (res.records > 0) {
-        await checkBackupDate();
-    }
-
     // Изменения в интерфейсе после инициализации и логина
     updateElements([
         [['passwdBtn', 'exportBtn', 'backupBtn', 'restoreBtn', 'importBtn', 'terminateAccountBtn'], 'disabled', false],
         ['btnLogout', 'classList', 'hidden', 'remove'],
         ['searchQuery', 'value', ''] // очистка поля поиска
     ]);
+
+    // проверим и покажем предложение создать бекап, если есть данные
+    if (res.records > 0) {
+        await checkBackupDate();
+    }
 
     let lastSwitch = sessionStorageGet('lastSwitch');
     let lastViewID = sessionStorageGet('lastViewID');
@@ -3264,7 +3264,7 @@ async function checkBackupDate() {
         if (confirm(message)) {
             // Инициируем создание бекапа
             switchTo(['loginArea', 'settingsArea', 'actionsArea']);
-            document.getElementById('backupBtn').click();
+            await document.getElementById('backupBtn').click();
         } else {
             // Пользователь отказался от бекапа, просто фиксируем дату предупреждение
             localStorageSet('lastWarningDate_' + suffix, now.toISOString());
