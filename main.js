@@ -2782,9 +2782,9 @@ function makeWysiwyg(id) {
 
     // конвертеры BB↔HTML
     function bbToHtml(bb) {
-        //alert('debug: bbToHtml '+bb);
+        if(debugIsOn) console.debug('bbToHtml IN: '+bb);
         // noinspection HtmlUnknownTarget
-        return bb
+        let res = bb
             .replace(/\r\n?/g, '\n')
             .replace(/^\n/, '')
             .replace(/&/g, '&amp;')
@@ -2808,18 +2808,21 @@ function makeWysiwyg(id) {
             .replace(/\s*\[hr]\s*\n?/gi, '<hr>')
             .replace(/\n/g, '<br>')
             .replace(/(<br\s*\/?>\s*)+$/gi, ''); // убрать все <br> в конце текста
+
+        if(debugIsOn) console.debug("bbToHtml OUT: "+res);
+        return res;
     }
 
 
     function htmlToBb(html) {
-        //alert('debug: '+html);
+        if(debugIsOn) console.debug('htmlToBb IN: '+html);
         let out = html
             .replace(/\r\n?/g, '\n')
             .replace(/<div class="align-center">(.*?)<\/div>/gis, '[center]$1[/center]')
             .replace(/<center>(.*?)<\/center>/gis, '[center]$1[/center]')
             .replace(/<div class="align-justify">(.*?)<\/div>/gis, '[justify]$1[/justify]')
-            .replace(/<div[^>]*>/i, '\n') // только первый в тексте <div...>, что бы не пропадал перевод после первой строки
             .replace(/<div[^>]*><br\s*\/?><\/div>/gi, '\n') // <div><br></div>
+            .replace(/<div[^>]*>/i, '\n') // только первый в тексте <div...>, что бы не пропадал перевод после первой строки
             .replace(/<div[^>]*>/gi, '') // удаляем все открывающие <div
             .replace(/<\/p><\/div>/gi, '\n') // что бы не было двойного перевода
             .replace(/<\/div><\/div>/gi, '\n') // что бы не было двойного перевода
@@ -2854,11 +2857,13 @@ function makeWysiwyg(id) {
             .replace(/&lt;/gi, '<')
             .replace(/&gt;/gi, '>');
 
+        if(debugIsOn) console.debug('htmlToBb OUT: '+out);
         return out;
     }
 
     function postProcess(bb) {
-        return bb
+        if(debugIsOn) console.debug('postProcess IN: '+bb);
+        let res = bb
             .replace(/\r\n?/g, '\n')
             .replace(/^\n/, '')
             .replace(/\[li]/gi, '[li]').replace(/\[\/li]\n*/gi, '[/li]')
@@ -2866,6 +2871,8 @@ function makeWysiwyg(id) {
             .replace(/\n?\[ul]\n*/gi, '[ul]').replace(/\n*\[\/ul]\n?/gi, '[/ul]')
             .replace(/\[h4]/gi, '[h4]').replace(/\[\/h4]\n*/gi, '[/h4]')
             .replace(/\[h3]/gi, '[h3]').replace(/\[\/h3]\n*/gi, '[/h3]');
+        if(debugIsOn) console.debug('postProcess OUT: '+res);
+        return res;
     }
 
     // Cинхронизация wysiwyg -> textarea при отправке формы
