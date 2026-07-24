@@ -13,7 +13,7 @@
             base-uri 'none';
             object-src 'none';">
     <link rel="icon" type="image/png" href="favicon.png">
-    <link rel="stylesheet" href="main.css?v6">
+    <link rel="stylesheet" href="main.css?v4">
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#3367D6">
     <link rel="apple-touch-icon" href="icons/icon-512.png">
@@ -204,9 +204,9 @@
         <h3 id="editTitle">Новая запись</h3>
         <form id="editForm" autocomplete="off">
             <input type="hidden" id="editId">
-            <label>Заголовок:<br><input type="text" id="editTitleInput" tabindex="1"></label>
-            <label>Теги:<br><input type="text" id="editTagsInput" tabindex="2"></label>
-            <label>Текст:<br><textarea id="editTextInput" tabindex="3"></textarea></label>
+            <label><input type="text" placeholder="Заголовок" id="editTitleInput" tabindex="1"></label>
+            <label><input type="text"  placeholder="Теги" id="editTagsInput" tabindex="2"></label>
+            <label><br><textarea id="editTextInput" tabindex="3"></textarea></label>
             <button type="submit" class="normal actionBtn" tabindex="4">Сохранить <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M11.28 6.78a.75.75 0 0 0-1.06-1.06L7.25 8.69 5.78 7.22a.75.75 0 0 0-1.06 1.06l2 2a.75.75 0 0 0 1.06 0l3.5-3.5Z"></path><path d="M16 8A8 8 0 1 1 0 8a8 8 0 0 1 16 0Zm-1.5 0a6.5 6.5 0 1 0-13 0 6.5 6.5 0 0 0 13 0Z"></path></svg></button>
             <button type="button" class="normal" id="btnCancelEdit" tabindex="5">Отменить </button>
         </form>
@@ -258,6 +258,6 @@
 
 </div>
 <footer>SMemo &copy; 2005 | <a href="#" id="btnHelpArea">About &amp; FAQ</a></footer>
-<script src="main.js"></script>
+<script src="main.js?v2"></script>
 </body>
 </html>
