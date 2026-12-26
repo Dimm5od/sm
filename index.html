@@ -1,19 +1,19 @@
 <!DOCTYPE html>
-<html lang="ru" xmlns="http://www.w3.org/1999/html">
+<html lang="ru">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
     <meta http-equiv="Content-Security-Policy"
           content="default-src 'none';
             manifest-src 'self';
             script-src 'self';
-            connect-src https://cptp.exima-online.net/smemo/ https://sm2.autocrash.com.ua/ https://sm3.autocrash.com.ua/ https://dimm5od.github.io/sm/;
+            connect-src https://cptp.exima-online.net/smemo/ https://sm2.autocrash.com.ua/ https://smemo.reshoster.com/ https://dimm5od.github.io/sm/;
             style-src 'self';
             img-src 'self' data: blob:;
             base-uri 'none';
             object-src 'none';">
     <link rel="icon" type="image/png" href="favicon.png">
-    <link rel="stylesheet" href="main.css?v4">
+    <link rel="stylesheet" href="main.css?v261226.3">
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#3367D6">
     <link rel="apple-touch-icon" href="icons/icon-512.png">
@@ -67,7 +67,7 @@
                     <option data-type="master" value="https://cptp.exima-online.net/smemo/api.php" selected>Основной
                         сервер
                     </option>
-                    <option data-type="slave" value="https://sm3.autocrash.com.ua/api.php">Резервный UkrLine</option>
+                    <option data-type="slave" value="https://smemo.reshoster.com/api.php">Резервный UkrLine</option>
                     <option data-type="slave" value="https://sm2.autocrash.com.ua/api.php">Резервный xen2</option>
                 </select>
                 <input type="checkbox" id="unsafePassphrase" value="1" class="small"> <label for="unsafePassphrase">Разрешить
@@ -86,11 +86,14 @@
             </div>
 
             <button type="submit" class="actionBtn">Применить / Войти</button>
+            <button type="button" id="btnFidoLogin" class="hidden">&#128273; Войти с ключом безопасности</button>
         </form>
     </div>
 
     <div id="actionsArea" class="hidden">
         <button id="passwdBtn" type="button" disabled>Изменить парольную фразу</button>
+        <br>
+        <button id="fidoBtn" type="button" disabled>Ключи безопасности (YubiKey / FIDO2)</button>
         <br>
         <button id="exportBtn" type="button" disabled>Экспорт данных</button>
         <br>
@@ -99,6 +102,8 @@
         <button id="backupBtn" type="button" disabled>Скачать бекап</button>
         <br>
         <button id="restoreBtn" type="button" disabled>Восстановить бекап</button>
+        <br>
+        <button id="reindexBtn" type="button" disabled title="Заново построить поисковый индекс тегов, чтобы составные теги (май_2025) находились по любой части">Переиндексировать теги</button>
         <br>
         <button id="terminateAccountBtn" type="button" class="color-red" disabled>Удалить все данные</button>
         <br>
@@ -146,7 +151,7 @@
         <div class="description">Внимание: восстановление <span class="color-red">удалит все существующие данные</span>
             и заменит их данными из выбранного вами бекапа!<br></div>
         <div id="backupInfo">файл бекапа не выбран</div>
-        <input type="file" id="fileInputBackup" accept=".gz">
+        <input type="file" id="fileInputBackup" accept=".gz,.json,.txt">
         <button id="doRestoreBtn" type="button" disabled>Восстановить бекап</button>
         <button id="doDecryptBtn" type="button" disabled>Расшифровать и экспортировать данные</button>
         <button id="closeRestoreBtn" type="button">Вернуться в настройки</button>
@@ -154,11 +159,27 @@
     </div>
 
 
+    <!-- Аппаратные ключи FIDO2 / YubiKey -->
+    <div id="fidoArea" class="hidden">
+        <h3>Ключи безопасности (YubiKey / FIDO2)</h3>
+        <div class="description">Привязанный ключ позволяет входить на любом устройстве без ввода секретной фразы: достаточно вставить ключ, ввести его PIN и коснуться.
+            Фраза хранится на сервере в зашифрованном виде, расшифровать её можно только самим ключом. Привяжите хотя бы два ключа (основной и запасной) и не теряйте саму фразу:
+            при её смене все ключи нужно будет привязать заново. Ключи привязываются к адресу, с которого открыт этот клиент.</div>
+        <div id="fidoList"></div>
+        <label for="fidoName">Название нового ключа:</label>
+        <input type="text" id="fidoName" maxlength="60" placeholder="Например: YubiKey основной" autocomplete="off">
+        <div id="fidoStatus" class="description"></div>
+        <button id="doFidoAddBtn" type="button" class="actionBtn">Привязать ключ</button>
+        <button id="closeFidoBtn" type="button">Вернуться в настройки</button>
+        <br><br>
+    </div>
+
     <div id="textArea" class="hidden">
         <h3>Шифрование текста</h3>
         <label for="textPassphrase">Секретная фраза: <span id="textAreaIcons"></span></label>
         <div class="password-wrapper">
-            <input type="text" id="textPassphrase" placeholder="Введите секретную фразу" value="">
+            <input type="password" id="textPassphrase" autocomplete="off" placeholder="Введите секретную фразу"
+                   value=""><span class="password-toggle" id="toggle5" data-toggle="textPassphrase">&#128065;</span>
         </div>
         <label for="encodeTextArea"><span
                 class="description">Вставьте текст, который нужно зашифровать / расшифровать</span></label>
@@ -187,10 +208,9 @@
     </div>
 
     <div id="viewArea" class="hidden">
-        <div id="viewActionButtons" class="align-right">
-            <button id="btnActionEdit" class="small">Правка</button>
-            <button id="btnActionDelete" class="color-red small">Удалить</button>
-            <button id="btnActionClose" class="small">Закрыть</button>
+        <div id="viewActionButtons" class="sticky-bar">
+            <button id="btnActionEdit" class="small" title="Правка (F2)">Правка</button>
+            <button id="btnActionClose" class="small" title="Закрыть (Esc)">Закрыть</button>
         </div>
         <div class="page-header">
             <div id="viewDate" class="noteDate"><span id="aid"></span></div>
@@ -201,19 +221,26 @@
     </div>
 
     <div id="editArea" class="hidden">
-        <h3 id="editTitle">Новая запись</h3>
         <form id="editForm" autocomplete="off">
+            <!-- Липкая панель: остаётся вверху экрана при прокрутке длинного текста -->
+            <div class="edit-bar sticky-bar">
+                <span id="editTitle" class="edit-bar-title">Новая запись</span>
+                <button type="button" class="small" id="btnCancelEdit" tabindex="5" title="Отменить (Esc)">Отменить</button>
+                <button type="submit" class="small actionBtn" id="btnSaveEdit" tabindex="4" title="Сохранить (Ctrl+S)"><span class="btn-label">Сохранить</span> <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M11.28 6.78a.75.75 0 0 0-1.06-1.06L7.25 8.69 5.78 7.22a.75.75 0 0 0-1.06 1.06l2 2a.75.75 0 0 0 1.06 0l3.5-3.5Z"></path><path d="M16 8A8 8 0 1 1 0 8a8 8 0 0 1 16 0Zm-1.5 0a6.5 6.5 0 1 0-13 0 6.5 6.5 0 0 0 13 0Z"></path></svg></button>
+            </div>
             <input type="hidden" id="editId">
-            <label><input type="text" placeholder="Заголовок" id="editTitleInput" tabindex="1"></label>
-            <label><input type="text"  placeholder="Теги" id="editTagsInput" tabindex="2"></label>
-            <label><br><textarea id="editTextInput" tabindex="3"></textarea></label>
-            <button type="submit" class="normal actionBtn" tabindex="4">Сохранить <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M11.28 6.78a.75.75 0 0 0-1.06-1.06L7.25 8.69 5.78 7.22a.75.75 0 0 0-1.06 1.06l2 2a.75.75 0 0 0 1.06 0l3.5-3.5Z"></path><path d="M16 8A8 8 0 1 1 0 8a8 8 0 0 1 16 0Zm-1.5 0a6.5 6.5 0 1 0-13 0 6.5 6.5 0 0 0 13 0Z"></path></svg></button>
-            <button type="button" class="normal" id="btnCancelEdit" tabindex="5">Отменить </button>
+            <textarea placeholder="Заголовок" id="editTitleInput" tabindex="1" rows="1" class="single-line"></textarea>
+            <textarea placeholder="Теги" id="editTagsInput" tabindex="2" rows="1" class="single-line"></textarea>
+            <div class="edit-body"><textarea id="editTextInput" tabindex="3" aria-label="Текст записи"></textarea></div>
+            <!-- Удаление доступно только из режима правки и только для уже сохранённой записи -->
+            <div class="edit-footer">
+                <button type="button" id="btnDeleteNote" class="small btn-danger hidden" tabindex="6">Удалить запись</button>
+            </div>
         </form>
     </div>
 
     <div id="passwdArea" class="hidden">
-        <form>
+        <form id="passwdForm">
         <h2>Изменение секретной фразы</h2>
         <label for="passphrase1">Старая фраза: <span id="secretIcons3"></span></label>
         <div class="password-wrapper">
@@ -257,7 +284,7 @@
     <div id="debug" class="hidden"></div>
 
 </div>
-<footer>SMemo &copy; 2005 | <a href="#" id="btnHelpArea">About &amp; FAQ</a></footer>
-<script src="main.js?v2"></script>
+<footer>SMemo &copy; 2025 | <a href="#" id="btnHelpArea">About &amp; FAQ</a> | html <span id="buildHtml">261226.3</span>, js <span id="buildJs">не загружен или старый</span></footer>
+<script src="main.js?v261226.3"></script>
 </body>
 </html>

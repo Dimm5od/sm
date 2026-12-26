@@ -1,16 +1,133 @@
 // noinspection JSDeprecatedSymbols
 
+/**
+ * @file main.js — вся клиентская логика SMemo (Secure Memo).
+ *
+ * Приложение — одностраничное, без сборки, модулей и внешних зависимостей: весь код
+ * выполняется в глобальной области видимости, UI представляет собой набор скрытых
+ * <div>-«областей» в index.html, между которыми переключает {@link switchTo}.
+ *
+ * Модель безопасности (важно понимать перед любыми правками):
+ *  1. Пользователь вводит только парольную фразу. Из неё {@link genKeys} детерминированно
+ *     выводит ЧЕТЫРЕ независимые сущности: login (идентификатор на сервере), secretKey
+ *     (ключ для подписи API-запросов), aesKey (ключ шифрования содержимого) и ENC
+ *     (состояние детерминированного кодировщика для серверного поиска).
+ *  2. Сервер никогда не получает ни фразу, ни производные от неё ключи шифрования —
+ *     только login, secretKey и уже зашифрованные данные.
+ *  3. Содержимое заметок шифруется AES-256-GCM ({@link encryptText}), а заголовок и теги
+ *     ДОПОЛНИТЕЛЬНО кодируются односторонним детерминированным кодом
+ *     ({@link makeEncState}) — только он позволяет серверу выполнять FULLTEXT-поиск,
+ *     не зная открытого текста.
+ *
+ * Соглашение об именах полей заметки, одинаковое на клиенте, в API и в БД:
+ *   title / tags  — детерминированно кодированные значения (поисковый индекс);
+ *   rtitle/ rtags — те же значения, но зашифрованные AES ("r" = real);
+ *   text / content — зашифрованное AES тело заметки.
+ */
+
 // ============================================================================================================
 // ===================== Глобальные переменные ================================================================
 // ============================================================================================================
 
-const required_api_version = '1.1'; // Если не совпадает с версией API сервера - будет показано предупреждение
-const client_version = '1.1';
+/**
+ * Версия API, с которой этот клиент гарантированно совместим.
+ * Сервер возвращает свою версию в поле `v` каждого ответа; при расхождении
+ * пользователю показывается предупреждение (см. {@link doLogin}).
+ * ВАЖНО: должна совпадать с константой API_VERSION в api.php.
+ * @type {string}
+ */
+const required_api_version = '1.2';
 
-let aesKey, textAesKey, secretKey, login, ENC, apiUrl, activeArea; // общие глобальные переменные
-let isLoggedIn = false; // флаг, выполнен ли вход
-let scorePassphrase = 0; // Стартовый уровень "сложности" введенного секрета
-let serverMaxInput = 5 * 1024 * 1024; // Размер максимального запроса к серверу. API с v1.1 передает при логине
+/** Версия клиента, показывается в разделе «Справка». @type {string} */
+const client_version = '1.2';
+
+/**
+ * Сборка main.js, показывается внизу страницы рядом со сборкой index.html. Меняется при
+ * каждой выгрузке вместе с тремя местами в index.html: `main.css?v`, `main.js?v` и `buildHtml`.
+ * @type {string}
+ */
+const client_build = '261226.3';
+
+/**
+ * Ключ AES-GCM текущего пользователя. Выводится из парольной фразы в {@link genKeys}
+ * и живёт только в памяти вкладки — ни в одно хранилище не пишется.
+ * @type {CryptoKey|false|undefined}
+ */
+let aesKey;
+
+/**
+ * Отдельный ключ AES-GCM для инструмента «Text Tools» (шифрование произвольного
+ * текста с произвольной фразой, никак не связанного с заметками пользователя).
+ * @type {CryptoKey|undefined}
+ */
+let textAesKey;
+
+/**
+ * Ключ подписи API-запросов (15 hex-символов). В отличие от aesKey он ИЗВЕСТЕН серверу:
+ * хранится в users.secret_key и используется обеими сторонами для расчёта sha256-подписи.
+ * Доступа к содержимому заметок не даёт.
+ * @type {string|false|undefined}
+ */
+let secretKey;
+
+/** Идентификатор пользователя на сервере (15 hex-символов), выводится из фразы. @type {string|false|undefined} */
+let login;
+
+/**
+ * Состояние детерминированного кодировщика, результат {@link makeEncState}.
+ * Единственный метод, который используется снаружи, — `ENC.encodeForIndex(text)`.
+ * @type {{encodeForIndex: function(string): Promise<string>, codesLen: number}|false|undefined}
+ */
+let ENC;
+
+/** URL выбранного пользователем сервера API (значение <select id="apiServer">). @type {string|undefined} */
+let apiUrl;
+
+/**
+ * Идентификатор области UI, показанной последней (первый элемент списка в {@link switchTo}).
+ * Используется обработчиком клавиш {@link escHandler}, чтобы понимать контекст нажатия.
+ * @type {string|undefined}
+ */
+let activeArea;
+
+/** Признак успешно выполненного входа. Проверяется перед любой операцией с данными. @type {boolean} */
+let isLoggedIn = false;
+
+/**
+ * Текущая позиция в истории браузера с точки зрения обработки кнопки «Назад»
+ * (см. {@link historyPushUp}): 0 — исходная запись страницы, 1–2 — служебные записи-заглушки.
+ * В сами записи кладётся только этот номер (`{smemo: n}`): ни id, ни заголовков заметок,
+ * URL не меняется. Значение переживает перезагрузку страницы вместе с history.state.
+ * @type {number}
+ */
+let histPos = Math.min(2, Number(history.state && history.state.smemo) || 0);
+
+/** Идёт обработка popstate — добавлять записи в историю в это время нельзя. @type {boolean} */
+let histBusy = false;
+
+/**
+ * Вкладки, открытые отсюда через {@link openNoteInNewTab} и ещё не получившие фразу:
+ * окно -> id заметки, которую в нём надо показать.
+ * @type {Map<Window, number>}
+ */
+const pendingTabs = new Map();
+
+/** Оценка сложности введённой фразы в процентах, обновляется {@link evaluatePassphrase}. @type {number} */
+let scorePassphrase = 0;
+
+/**
+ * Максимальный размер запроса к серверу в байтах. Значение по умолчанию используется
+ * до входа; после логина сервер присылает своё в поле `max_input` (API >= 1.1).
+ * @type {number}
+ */
+let serverMaxInput = 5 * 1024 * 1024;
+
+/**
+ * Таймаут одного запроса к серверу, мс. Без него запрос к «зависшему» серверу ждал бы ответа
+ * бесконечно. Значение большое намеренно: backup/restore гонят мегабайты по медленному каналу.
+ * @type {number}
+ */
+const REQUEST_TIMEOUT_MS = 120000;
 
 // Настройки по умолчанию
 let debugIsOn = false;  // по умолчанию отладка выключена
@@ -26,21 +143,26 @@ const messagePleaseLoginFirst = 'Ошибка: вход не выполнен!\n
 // ============================================================================================================
 // ===================== Назначение обработчиков событий ======================================================
 // ============================================================================================================
+// Обработчики навешиваются сразу при разборе скрипта, а не по DOMContentLoaded: тег <script>
+// подключён в конце <body>, поэтому все элементы к этому моменту уже существуют.
+// Исключение — блок в DOMContentLoaded ниже: там инициализация, которой нужны размеры элементов.
 
 // Показываем иконки при вводе passphrase и обновляем индикатор "надежности" по мере набора секрета
-document.getElementById('passphrase').addEventListener('input', async () => {
-    await updateSecretIcons(['secretIcons', 'secretIcons2']);
+document.getElementById('passphrase').addEventListener('input', async (e) => {
+    await updateSecretIcons(['secretIcons', 'secretIcons2'], e.currentTarget.value);
     evaluatePassphrase('passphrase', 'progress');
 });
 
-document.getElementById('passphrase2').addEventListener('input', async() => {
-    await updateSecretIcons('secretIcons4');
+document.getElementById('passphrase2').addEventListener('input', async (e) => {
+    await updateSecretIcons('secretIcons4', e.currentTarget.value);
     evaluatePassphrase('passphrase2', 'progress2');
 
 });
-document.getElementById('passphrase1').addEventListener('input', async () => {
-    await updateSecretIcons('secretIcons3');
+document.getElementById('passphrase1').addEventListener('input', async (e) => {
+    await updateSecretIcons('secretIcons3', e.currentTarget.value);
 });
+// Enter в поле новой фразы не должен отправлять форму и перезагружать страницу
+document.getElementById('passwdForm').addEventListener('submit', e => e.preventDefault());
 document.getElementById('enableDebug').addEventListener('change', updateSettingDebug); // Изменение настройки "Включить отладку"
 document.getElementById('debugToggle').addEventListener('click', debugToggle); // Сворачивает / разворачивает панель отладки
 document.getElementById('unsafePassphrase').addEventListener('change', updateSettingUnsafePassphrase); // Изменение настройки "Разрешить простые фразы"
@@ -51,13 +173,49 @@ document.getElementById('doDecodeTextBtn').addEventListener('click', handlerDecr
 document.getElementById('apiServer').addEventListener('change', updateApiServer); // Сохранение выбранного сервера при изменении
 document.getElementById('btnTextArea').addEventListener('click', onBtnTextAreaClick); // Show crypt / decrypt text form
 document.getElementById('btnLogout').addEventListener('click', onBtnLogoutClick); // Logout button
+document.getElementById('btnFidoLogin').addEventListener('click', fidoLogin); // Вход по аппаратному ключу FIDO2
+document.getElementById('fidoBtn').addEventListener('click', showFidoArea); // Управление аппаратными ключами
+document.getElementById('doFidoAddBtn').addEventListener('click', fidoAddKey); // Привязка нового ключа
+document.getElementById('closeFidoBtn').addEventListener('click', (e) => { // Возврат из управления ключами
+    e.preventDefault();
+    updateElements([['fidoStatus', 'textContent', '']]);
+    switchTo(['loginArea', 'settingsArea', 'actionsArea']);
+});
+// Кнопку входа по ключу показываем, только если браузер вообще умеет WebAuthn
+if (fidoIsSupported()) document.getElementById('btnFidoLogin').classList.remove('hidden');
 document.addEventListener("keydown", escHandler, {capture: true}); // обработка для нажатия ESC
+document.addEventListener("keydown", saveHotkeyHandler); // Ctrl+S / Ctrl+Enter в редакторе — сохранить
+document.getElementById('btnDeleteNote').addEventListener('click', onBtnDeleteNoteClick); // Удаление — только из режима правки
+window.addEventListener('message', handoffRequestHandler); // Новая вкладка просит фразу
+initNoteLinkMenu(); // Правый клик, средняя кнопка на ссылках на заметки
+initEditDirtyTracking(); // Отслеживание несохранённых изменений в форме правки
+initVisualViewportVars(); // Липкие панели над экранной клавиатурой (iOS)
+
+document.getElementById('editTitleInput').addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+        e.preventDefault();
+    }
+});
+
+document.getElementById('editTagsInput').addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+        e.preventDefault();
+    }
+});
 
 // ============================================================================================================
 // ===================== Инициализация. Выполняется разово при загрузке страницы ==============================
 // ============================================================================================================
 
 document.getElementById('version').textContent = client_version;
+
+// Сборки внизу страницы. Разные номера — браузер или CDN отдали один из файлов из старого кеша
+const buildHtml = document.getElementById('buildHtml');
+const buildJs = document.getElementById('buildJs');
+if (buildHtml && buildJs) {
+    buildJs.textContent = client_build;
+    if (buildHtml.textContent !== client_build) buildJs.classList.add('color-red');
+}
 
 // === Сохранение и загрузка выбранного пользователем сервера
 const selectApiServer = document.getElementById('apiServer');
@@ -90,10 +248,18 @@ updateSettingTools(); // спрячем / покажем кнопку в зав�
 
 
 // === Пробуем восстановить сохраненный секрет и выполнить автоматический логин
+// Сценарий: если пользователь включил "Сохранить секретную фразу", то в localStorage.encData
+// лежит фраза, зашифрованная ключом, который выдаёт биометрия (WebAuthn PRF).
+// Ключ нигде не хранится — он каждый раз заново выводится аутентификатором,
+// поэтому без успешной биометрии значение encData бесполезно.
 const checkboxSavePassphrase = document.getElementById('savePassphrase');
+// IIFE, потому что верхнеуровневый await недоступен: скрипт подключён как обычный (не module).
 (async () => {
     settingSavePassphrase = localStorageGet('savePassphrase');
     checkboxSavePassphrase.checked = (settingSavePassphrase === '1');
+
+    // Вкладка открыта из другой вкладки SMemo: фразу передаст она, биометрия не нужна
+    if (location.hash === '#handoff' && await loginByHandoff()) return;
 
     let savedPassphrase;
     // Попробуем расшифровать passphrase из localStorage, если включено сохранение
@@ -104,8 +270,19 @@ const checkboxSavePassphrase = document.getElementById('savePassphrase');
                 /** @type {ArrayBuffer} */
                 let bioKey = await getBioKeyFromUser();
                 const aesKey = await crypto.subtle.importKey("raw", bioKey, "AES-GCM", false, ["encrypt", "decrypt"]);
-                savedPassphrase = await decryptText(enc, aesKey);
-                console.log('debug: passphrase расшифрована и записана в sessionStorage!');
+                const decrypted = await decryptText(enc, aesKey);
+                // decryptText при ошибке не бросает исключение, а возвращает строку-маркер.
+                // Её нельзя принимать за фразу: иначе автологин пойдёт с текстом
+                // "[Corrupted data / invalid key]" и может предложить зарегистрировать новый аккаунт.
+                // Сохранённая фраза в этом случае бесполезна — удаляем её, после ручного входа
+                // doLogin() сохранит фразу заново.
+                if (decrypted === '[Corrupted data]' || decrypted === '[Corrupted data / invalid key]') {
+                    console.warn('Сохранённую фразу не удалось расшифровать ключом биометрии, удаляем encData');
+                    localStorageRemove('encData');
+                } else {
+                    savedPassphrase = decrypted;
+                    console.log('debug: passphrase расшифрована');
+                }
             } catch (e) {
                 console.log('debug: ошибка получения ключа');
                 // ошибка получения ключа / расшифровки, покажем форму логина
@@ -127,7 +304,9 @@ const checkboxSavePassphrase = document.getElementById('savePassphrase');
     }
 })();
 
-// Запускаем некоторые функции после загрузки DOM
+// Запускаем некоторые функции после загрузки DOM.
+// Этим инициализациям нужен полностью построенный DOM: автодополнение вычисляет
+// координаты поля ввода, чтобы позиционировать выпадающий список.
 document.addEventListener('DOMContentLoaded', () => {
     initPasswordToggles(); // значки для просмотра паролей
     initTagAutocomplete('searchQuery'); // Подключаем подсказки автозавершения для поиска
@@ -138,6 +317,14 @@ document.addEventListener('DOMContentLoaded', () => {
 // ===================== Функции обработчиков =================================================================
 // ============================================================================================================
 
+/**
+ * Обработчик смены сервера в выпадающем списке.
+ * Запоминает выбор в localStorage и переносит цвет выбранного <option> на сам <select>
+ * (иначе в большинстве браузеров подсветка резервных серверов не видна в свёрнутом состоянии).
+ * Вызывается как обработчик события, поэтому `this` — это элемент <select>.
+ * @this {HTMLSelectElement}
+ * @returns {void}
+ */
 function updateApiServer() {
     localStorageSet('apiServer', this.value);
     const selectedOption = this.options[this.selectedIndex];
@@ -145,14 +332,31 @@ function updateApiServer() {
     this.style.backgroundColor = computedStyle.backgroundColor;
     this.style.color = computedStyle.color;
 }
+/**
+ * Глобальная обработка клавиш: Escape (закрыть текущую форму) и F2 (правка открытой заметки).
+ * Удаление заметки с клавиатуры намеренно не поддерживается — только кнопкой в режиме правки.
+ *
+ * Роутера в приложении нет, поэтому «что делать по Esc» определяется по текущей активной
+ * области {@link activeArea}: обработчик просто эмулирует клик по соответствующей кнопке
+ * закрытия. Навешан с {capture: true}, чтобы отработать раньше обработчиков внутри форм.
+ *
+ * @param {KeyboardEvent} event
+ * @returns {void}
+ */
 function escHandler(event) {
+    // Открыто меню внутренней ссылки — Esc закрывает только его, заметка остаётся
+    if (event.key === "Escape" && closeNoteLinkMenu()) {
+        event.preventDefault();
+        return;
+    }
     if (activeArea === 'viewArea') {
         if (event.key === "Escape") {
             document.getElementById("btnActionClose").click();
             return;
         }
-        if (event.key === "Delete") {
-            document.getElementById("btnActionDelete").click();
+        if (event.key === "F2") {
+            if (event.preventDefault) event.preventDefault();
+            document.getElementById("btnActionEdit").click();
             return;
         }
     }
@@ -194,6 +398,12 @@ function escHandler(event) {
             return;
         }
     }
+    if (activeArea === 'fidoArea') {
+        if (event.key === "Escape") {
+            document.getElementById("closeFidoBtn").click();
+            return;
+        }
+    }
     if (activeArea === 'restoreArea') {
         if (event.key === "Escape") {
             document.getElementById("closeRestoreBtn").click();
@@ -202,11 +412,12 @@ function escHandler(event) {
     }
     if (activeArea === 'editArea') {
         if (event.key === "Escape") {
-            let title = document.getElementById('editTitleInput').value;
-            let tags = document.getElementById('editTagsInput').value;
-            if ((title === '' && tags === '') || confirm('Закрыть форму?')) {
-                document.getElementById("btnCancelEdit").click();
+            // Открыт список подсказок тегов — первый Esc закрывает только его
+            const box = document.getElementById('autocomplete-editTagsInput');
+            if (event.target === document.getElementById('editTagsInput') && box && box.style.display !== 'none' && box.style.display !== '') {
+                return;
             }
+            requestCloseEditor();
             return;
         }
     }
@@ -223,6 +434,112 @@ function escHandler(event) {
     }
 }
 
+// ============================================================================================================
+// ===================== Кнопка «Назад» браузера ==============================================================
+//
+// Роутера нет, адрес страницы не меняется. Чтобы «Назад» не уводил со страницы, а закрывал
+// открытую заметку / результаты поиска (как Esc), в историю добавляется не больше двух
+// записей-заглушек {smemo: 1|2} — по числу открытых «слоёв» интерфейса, см. uiLevel().
+//
+// Записи добавляются только когда слоёв стало больше (это всегда ответ на клик или Enter —
+// иначе Chrome помечает запись как «пропускаемую» и «Назад» перепрыгивает через неё).
+// При закрытии кнопкой или Esc записи НЕ удаляются: лишняя заглушка просто переиспользуется
+// при следующем открытии, а если закрывать уже нечего — popstate проходит её насквозь.
+
+/**
+ * Число открытых «слоёв» интерфейса, которые закрывает кнопка «Назад»:
+ * 0 — главная (поиск без результатов), форма входа;
+ * 1 — результаты поиска, заметка, открытая с главной, или служебная форма (справка, импорт…);
+ * 2 — заметка (просмотр или правка) поверх результатов поиска.
+ * @returns {number}
+ */
+function uiLevel() {
+    switch (activeArea) {
+        case 'searchArea':
+        case 'viewArea':
+        case 'editArea': {
+            if (!isLoggedIn) return 0;
+            const results = document.getElementById('searchResultsList').textContent !== '' ? 1 : 0;
+            return activeArea === 'searchArea' ? results : results + 1;
+        }
+        case 'helpArea':
+        case 'textArea':
+        case 'importArea':
+        case 'exportArea':
+        case 'passwdArea':
+        case 'fidoArea':
+        case 'restoreArea':
+            // Формы открываются с разных экранов и закрываются по Esc. Нужна хотя бы одна
+            // заглушка, а уже существующие оставляем как есть, чтобы не плодить записи.
+            return Math.max(1, histPos);
+        default:
+            return 0;
+    }
+}
+
+/**
+ * Добавляет в историю заглушки, если открытых слоёв стало больше, чем записей.
+ * Вызывается после каждого переключения областей и отрисовки результатов поиска.
+ * @returns {void}
+ */
+function historyPushUp() {
+    if (histBusy) return;
+    const level = uiLevel();
+    while (histPos < level) {
+        histPos++;
+        history.pushState({smemo: histPos}, '');
+    }
+}
+
+/**
+ * Закрывает верхний слой интерфейса — то же, что нажатие Esc. Для результатов поиска
+ * дополнительно прячется список подсказок тегов (Esc закрыл бы сначала только его).
+ * @returns {void}
+ */
+function closeTopLayer() {
+    if (activeArea === 'searchArea') {
+        document.querySelectorAll('.autocomplete-box').forEach(box => box.style.display = 'none');
+        const link = document.getElementById('clearResultLink');
+        if (link) link.click();
+        return;
+    }
+    escHandler({key: 'Escape'});
+}
+
+// «Назад» / «Вперёд» браузера в пределах наших заглушек
+window.addEventListener('popstate', (e) => {
+    const target = Math.min(2, Number(e.state && e.state.smemo) || 0);
+    const steps = histPos - target;
+    histPos = target;
+    if (steps <= 0) return; // «Вперёд»: что было открыто, по истории не восстанавливаем (её не храним)
+
+    if (uiLevel() === 0) {
+        // Закрывать нечего — остались лишние заглушки. Ведём себя как обычный «Назад».
+        history.go(-(target + 1));
+        return;
+    }
+
+    histBusy = true;
+    try {
+        for (let i = 0; i < steps && uiLevel() > 0; i++) closeTopLayer();
+    } finally {
+        histBusy = false;
+    }
+    // Если слой не закрылся (отказ в «Закрыть форму?») или под ним оказалось больше
+    // слоёв, чем осталось записей, — восстановим заглушки.
+    historyPushUp();
+});
+
+// Подтверждение ухода со страницы после входа — защита от случайной перезагрузки (F5, Ctrl+R),
+// закрытия вкладки, перехода на другой сайт или «Назад», когда закрывать уже нечего.
+// На форме входа не спрашиваем: терять там нечего. Текст диалога браузер показывает свой.
+window.addEventListener('beforeunload', (e) => {
+    if (isLoggedIn) {
+        e.preventDefault();
+        e.returnValue = '';
+    }
+});
+
 /**
  * Действие выполняемое для "выхода" из системы
  * удаление сохраненной секретной фразы, ключей, флагов, визуальные изменения в интерфейсе и т.д.
@@ -236,15 +553,25 @@ function onBtnLogoutClick(e) {
     aesKey = false;
     ENC = false;
     isLoggedIn = false;
+    textAesKey = undefined; // в Text Tools мог быть скопирован ключ аккаунта
+    cleanupRestore(); // забываем разобранный файл бекапа
     updateElements([
-        ['passphrase', 'value', ''],
+        [['passphrase', 'textPassphrase', 'exportTextArea'], 'value', ''],
         ['btnLogout', 'classList', 'hidden', 'add'],
-        [['passwdBtn', 'exportBtn', 'importBtn', 'backupBtn', 'restoreBtn', 'terminateAccountBtn'], 'disabled', true],
-        [['secretIcons', 'secretIcons2', 'secretIcons3'], 'textContent', ''],
+        [['passwdBtn', 'fidoBtn', 'exportBtn', 'importBtn', 'backupBtn', 'restoreBtn', 'reindexBtn', 'terminateAccountBtn'], 'disabled', true],
+        // debug: в панели отладки остаются secretKey и тексты запросов
+        [['secretIcons', 'secretIcons2', 'secretIcons3', 'textAreaIcons', 'debug'], 'textContent', ''],
         ['progress', 'style.width', '0%'],
     ]);
 }
 
+/**
+ * Расшифровка произвольного текста в инструменте «Text Tools».
+ * Использует {@link textAesKey} — ключ, выведенный из ОТДЕЛЬНОЙ фразы, введённой в этой же
+ * форме, а не из фразы аккаунта. Результат подменяет содержимое текстового поля.
+ * @param {Event} e
+ * @returns {Promise<void>}
+ */
 async function handlerDecryptText(e) {
     e.preventDefault();
     const area = document.getElementById('encodeTextArea');
@@ -263,7 +590,11 @@ async function handlerDecryptText(e) {
 }
 
 /**
- *
+ * Полное удаление аккаунта: регистрации и всех заметок.
+ * Заметки удаляются на стороне БД каскадом по внешнему ключу notes.user -> users.login,
+ * поэтому серверу достаточно одной операции `terminate`.
+ * Действие необратимо, поэтому запрашивается два подтверждения подряд.
+ * @param {Event} event
  * @returns {Promise<void>}
  */
 async function handlerTerminateAccount(event) {
@@ -280,6 +611,10 @@ async function handlerTerminateAccount(event) {
                 localStorageRemove('dataChanged_' + login.slice(-3));
                 localStorageRemove('lastBackupDate_' + login.slice(-3));
                 localStorageRemove('lastWarningDate_' + login.slice(-3));
+                // Аккаунта больше нет — приводим интерфейс в состояние «выход выполнен»,
+                // иначе isLoggedIn остаётся true и кнопки действий активны
+                document.getElementById('btnLogout').click();
+                switchTo('loginArea');
             } else {
                 showError('Удаление данных', res);
             }
@@ -296,7 +631,7 @@ async function updateSettingSavePassphrase() {
     settingSavePassphrase = (this.checked) ? '1' : '0';
     if (!localStorageSet('savePassphrase', settingSavePassphrase)) {
         alert('Локальное хранилище не доступно, сохранить фразу не получится!');
-        settingSavePassphrase = 0;
+        settingSavePassphrase = '0';
         checkboxSavePassphrase.checked = false;
         checkboxSavePassphrase.disabled = true;
     }
@@ -308,6 +643,9 @@ async function updateSettingSavePassphrase() {
         if (credId) {
             // Проверяем сохраненные данные
             const res = await getBioKeyFromUser();
+            // Устройство не поддерживает PRF: getBioKeyFromUser() уже отключил настройку
+            // и сообщил пользователю — повторно регистрировать passkey бессмысленно.
+            if (settingSavePassphrase !== '1') return;
             if (res === false) {
                 console.warn("Проверка регистрации биометрии не удалась, удаляем сохраненный credId");
                 // Удалим сохраненные данные биометрии
@@ -324,7 +662,7 @@ async function updateSettingSavePassphrase() {
                 // Не удалось активировать биометрию!
                 alert('Не удалось активировать биометрию. Фраза не будет сохранена');
                 checkboxSavePassphrase.checked = false;
-                settingSavePassphrase = 0;
+                settingSavePassphrase = '0';
                 localStorageSet('savePassphrase','0');
             }
         }
@@ -421,7 +759,10 @@ function onBtnTextAreaClick(e) {
 // ===================== универсальные функции вынесены в main.js  ============================================
 
 
-// Обработчик кликов по тегам при просмотре статьи
+// Обработчик кликов по тегам при просмотре статьи.
+// Делегирование на document: теги отрисовываются динамически в viewNote(), поэтому вешать
+// обработчик на сами элементы бессмысленно. Событие pointerup (а не click) выбрано ради
+// одинакового поведения мыши и тача.
 document.addEventListener('pointerup', event => {
     if (event.pointerType === 'mouse' && event.button !== 0) return; // реагируем только на ЛКМ
     const span = event.target.closest('span.tag-label');
@@ -460,6 +801,9 @@ document.getElementById('textPassphrase').addEventListener('input', async functi
     document.getElementById('textAreaIcons').textContent = icons; // выводим результат
 });
 
+// Пересчёт ключа для Text Tools. Слушаем 'change', а не 'input': genKeys() выполняет
+// 100 000 итераций PBKDF2 и на каждое нажатие клавиши её вызывать нельзя.
+// Из четырёх возвращаемых значений нужен только третий элемент — aesKey.
 document.getElementById('textPassphrase').addEventListener('change', async function () {
     [, , textAesKey] = await genKeys(this.value); // Получаем новый ключ для шифрования текста
     //console.log('New textAesKey from '+this.value);
@@ -504,6 +848,8 @@ document.getElementById('clearTextBtn').onclick = (e) => {
 }
 
 // === System settings ===
+// Ссылка работает как переключатель: если блок действий уже показан — сворачиваем настройки,
+// иначе разворачиваем. Текст самой ссылки меняется соответственно.
 document.getElementById('lnkSettings').onclick = (e) => {
     e.preventDefault();
     if(document.getElementById('actionsArea').classList.contains('hidden')===false){
@@ -577,6 +923,11 @@ document.getElementById('btnDoPasswd').onclick = async (e) => {
     // проверяем вход (и выполняем регистрацию если нужно) с новым логином
     const [newLogin, newSecretKey, newAesKey, newENC] = await genKeys(newPassphrase);
     if (debugIsOn) console.log(`Passwd from ${login} to ${newLogin} with key ${newSecretKey}`);
+    // Если новый аккаунт создан здесь и процедура прервалась — его нужно удалить, а не оставлять пустым
+    let newAccountCreated = false;
+    const dropNewAccount = async () => {
+        if (newAccountCreated) await sendRequest('terminate', {}, apiUrl, newLogin, newSecretKey);
+    };
 
     let res = await sendRequest('login', {}, apiUrl, newLogin, newSecretKey);
     if (res && typeof res === 'object' && res.ok === true) {
@@ -592,6 +943,7 @@ document.getElementById('btnDoPasswd').onclick = async (e) => {
                 // Ошибка регистрации
                 return false;
             }
+            newAccountCreated = true;
         } else {
             // Пользователь не зарегистрирован, регистрация не разрешена
             alert("Не получается создать нового пользователя, т.к. сервер не разрешает новые регистрации");
@@ -625,13 +977,14 @@ document.getElementById('btnDoPasswd').onclick = async (e) => {
     /** @type {backupResponse} */
     res = await sendRequest('backup', {}, apiUrl, login, secretKey);
     if (res && typeof res === 'object' && res.ok === true) {
-        const u8 = new Uint8Array([...atob(res.filecontent)].map(c => c.charCodeAt(0)));
+        const u8 = base64ToUint8(res.filecontent);
         let text = await ungzip(u8);
         try {
             text = JSON.parse(text);
         } catch (e) {
             console.warn('Invalid JSON:', text.slice(0, 300) + '...');
             alert('Ошибка обработки, не валидный JSON в бекапе данных!');
+            await dropNewAccount();
             resetPasswdBtn();
             return;
         }
@@ -647,7 +1000,16 @@ document.getElementById('btnDoPasswd').onclick = async (e) => {
             // Расшифровка полученных данных
             const title = await decryptText(n.rtitle, aesKey);
             const tags = await decryptText(n.rtags, aesKey);
-            const text = await decryptText(n.content, aesKey);
+            const body = await decryptText(n.content, aesKey);
+
+            // Повреждённую запись нельзя молча перешифровать: строка-маркер стала бы её текстом,
+            // а старый аккаунт с оригиналом затем удаляется. Прерываем процедуру.
+            if ([title, tags, body].some(s => s === '[Corrupted data]' || s === '[Corrupted data / invalid key]')) {
+                alert(`Запись #${n.uid} не расшифровывается текущей фразой (повреждена).\n\nСмена фразы прервана, ваша секретная фраза остается прежней.\n\nСначала проверьте данные через «Скачать бекап»`);
+                await dropNewAccount();
+                resetPasswdBtn();
+                return false;
+            }
 
             // Добавляем запись в новый логин
             // Кодируем данные и добавляем в список
@@ -655,8 +1017,8 @@ document.getElementById('btnDoPasswd').onclick = async (e) => {
                 uid: n.uid,
                 title: await newENC.encodeForIndex(title),
                 rtitle: await encryptText(title, newAesKey),
-                content: await encryptText(text, newAesKey),
-                tags: await newENC.encodeForIndex(tags),
+                content: await encryptText(body, newAesKey),
+                tags: await newENC.encodeForIndex(expandTags(tags)), // индекс заново строится из rtags, где части составных тегов не хранятся
                 rtags: await encryptText(tags, newAesKey),
                 date_created: n.date_created,
                 date_modified: n.date_modified
@@ -674,10 +1036,17 @@ document.getElementById('btnDoPasswd').onclick = async (e) => {
             importedRecords = res.rows;
         } else {
             showError('Не удалось загрузить новые данные на сервер\n\nВсе сделанные изменения отменены, ваша секретная фраза остается прежней!\n\nдетали ошибки: [op=restore]', res);
+            await dropNewAccount(); // созданный пустой аккаунт не оставляем
             resetPasswdBtn(); // разблокируем кнопки
             return false;
         }
         btn.textContent = `Обработка завершена`;
+
+        // Аппаратные ключи привязаны к старому аккаунту (в их «коробках» лежит старая фраза)
+        // и удалятся вместе с ним каскадом. Перепривязать их автоматически нельзя — для этого
+        // нужен каждый физический ключ, поэтому только сообщаем пользователю.
+        const fidoListRes = await sendRequest('fido_list', {}, apiUrl, login, secretKey);
+        const fidoKeysLost = (fidoListRes && fidoListRes.ok === true && Array.isArray(fidoListRes.keys)) ? fidoListRes.keys.length : 0;
 
         // удаление старого логина и всех данных если все записи перенесены в новый
         res = await sendRequest('terminate', {}, apiUrl, login, secretKey);
@@ -686,7 +1055,8 @@ document.getElementById('btnDoPasswd').onclick = async (e) => {
         } else {
             showError('Ошибка удаления старых данных:', res);
         }
-        alert(`Секретная фраза изменена\n\nОбработано записей: ${importedRecords} из ${totalCount} шт.\n\nПрежний аккаунт и все его данные удалены. Сейчас будет выполнен вход с новой парольной фразой`);
+        const fidoNote = fidoKeysLost ? `\n\nПривязки ключей безопасности (${fidoKeysLost} шт.) удалены вместе с прежним аккаунтом — привяжите ключи заново в настройках.` : '';
+        alert(`Секретная фраза изменена\n\nОбработано записей: ${importedRecords} из ${totalCount} шт.\n\nПрежний аккаунт и все его данные удалены.${fidoNote}\n\nСейчас будет выполнен вход с новой парольной фразой`);
         localStorageSet('dataChanged_' + newLogin.slice(-3), 'true'); // есть измененные данные для бекапа
         localStorageRemove('dataChanged_' + login.slice(-3));
         localStorageRemove('lastBackupDate_' + login.slice(-3));
@@ -703,11 +1073,18 @@ document.getElementById('btnDoPasswd').onclick = async (e) => {
 
     } else {
         showError('Не удалось получить данные для расшифровки\n\nВаша секретная фраза остается прежней!\n\nдетали ошибки: [op=backup]', res);
+        await dropNewAccount(); // созданный пустой аккаунт не оставляем
         resetPasswdBtn(); // разблокируем кнопки
         return false;
     }
 }
 
+/**
+ * Возвращает кнопки формы смены фразы в исходное состояние.
+ * Вызывается на каждом выходе из процедуры смены фразы, в том числе по ошибке,
+ * иначе кнопка останется заблокированной с текстом «Обработка...».
+ * @returns {void}
+ */
 function resetPasswdBtn() {
     updateElements([
         [['btnDoPasswd', 'btnCancelPasswd'], 'disabled', false],
@@ -715,6 +1092,130 @@ function resetPasswdBtn() {
         ['btnDoPasswd', 'textContent', 'Изменить секретную фразу'],
     ]);
 }
+
+// === Переиндексация тегов ===
+/**
+ * Заново строит поисковый индекс тегов (поле tags) у ВСЕХ записей аккаунта.
+ *
+ * Зачем: составной тег («май_2025») находится поиском по частям только если при записи
+ * индекс был построен через {@link expandTags}. У записей, созданных до появления
+ * expandTags, пришедших импортом JSON или пересозданных сменой фразы в старых версиях
+ * клиента, в индексе лежит только тег целиком — FULLTEXT считает «_» частью слова,
+ * и по «май» или «2025» такая запись не находится.
+ *
+ * Как: backup → расшифровка rtags → encodeForIndex(expandTags(...)) → restore с флагом
+ * passwd=true в тот же аккаунт (тот же механизм, что при смене фразы: подпись сервера не
+ * нужна, uid и даты сохраняются). На сервере restore — одна транзакция: при любой ошибке
+ * данные остаются прежними. Заголовок, тело, rtitle и rtags передаются без изменений.
+ *
+ * Если ни у одной записи индекс не изменился — restore не выполняется вовсе.
+ * @param {Event} e
+ * @returns {Promise<void>}
+ */
+document.getElementById('reindexBtn').onclick = async (e) => {
+    e.preventDefault();
+    if (!isLoggedIn || !login) {
+        alert(messagePleaseLoginFirst);
+        return;
+    }
+    if (!confirm('Переиндексация тегов\n\nПоисковый индекс тегов всех записей будет построен заново, чтобы составные теги (например «май_2025») находились поиском по любой части («май», «2025»).\n\nСодержимое записей, их номера и даты не меняются.\n\nНе редактируйте записи на других устройствах, пока идёт переиндексация: изменения, сделанные в это время, будут потеряны.\n\nХотите продолжить?')) {
+        return;
+    }
+
+    const btn = document.getElementById('reindexBtn');
+    const btnText = btn.textContent;
+    updateElements([
+        [['reindexBtn', 'passwdBtn', 'importBtn', 'restoreBtn', 'terminateAccountBtn'], 'disabled', true],
+        ['reindexBtn', 'textContent', 'Получение данных...'],
+    ]);
+    const resetBtn = () => updateElements([
+        [['reindexBtn', 'passwdBtn', 'importBtn', 'restoreBtn', 'terminateAccountBtn'], 'disabled', !isLoggedIn],
+        ['reindexBtn', 'textContent', btnText],
+    ]);
+
+    try {
+        let res = await sendRequest('backup', {}, apiUrl, login, secretKey);
+        if (!res || typeof res !== 'object' || res.ok !== true) {
+            showError('Не удалось получить данные для переиндексации\n\nДанные не изменены.\n\nдетали ошибки: [op=backup]', res);
+            return;
+        }
+
+        let backup;
+        try {
+            backup = JSON.parse(await ungzip(base64ToUint8(res.filecontent)));
+        } catch (err) {
+            console.warn('reindex: invalid backup JSON', err);
+            alert('Ошибка обработки: сервер вернул некорректные данные.\n\nДанные не изменены.');
+            return;
+        }
+        const rows = (backup && Array.isArray(backup.content)) ? backup.content : null;
+        if (!rows) {
+            alert('Ошибка обработки: в ответе сервера нет списка записей.\n\nДанные не изменены.');
+            return;
+        }
+        if (rows.length === 0) {
+            alert('В аккаунте нет записей — переиндексировать нечего.');
+            return;
+        }
+
+        const data = [];
+        const tooLong = []; // uid записей, у которых развёрнутый индекс не влез в поле tags
+        let changed = 0;
+        let i = 0;
+        for (const n of rows) {
+            i++;
+            btn.textContent = `Обработка: ${i} из ${rows.length}`;
+
+            const tags = await decryptText(n.rtags, aesKey);
+            // Повреждённую запись не трогаем и всю процедуру прерываем: restore заменяет все
+            // записи разом, а «пропустить» одну из них значило бы её удалить.
+            if (tags === '[Corrupted data]' || tags === '[Corrupted data / invalid key]') {
+                alert(`Теги записи #${n.uid} не расшифровываются текущей фразой (запись повреждена).\n\nПереиндексация прервана, данные не изменены.`);
+                return;
+            }
+
+            let newTags = await ENC.encodeForIndex(expandTags(tags));
+            // Лимиты поля tags на сервере: 4..1024 символа. Развёрнутый индекс длиннее
+            // исходного; если он не влезает — оставляем индекс без разворота, чтобы
+            // restore не упал на всей пачке.
+            if (newTags.length > 1024) {
+                tooLong.push(n.uid);
+                newTags = await ENC.encodeForIndex(tags);
+            }
+            if (newTags.length < 4 || newTags.length > 1024) newTags = n.tags;
+
+            if (newTags !== n.tags) changed++;
+            data.push({
+                uid: n.uid,
+                title: n.title,
+                rtitle: n.rtitle,
+                content: n.content,
+                tags: newTags,
+                rtags: n.rtags,
+                date_created: n.date_created,
+                date_modified: n.date_modified
+            });
+        }
+
+        const tooLongNote = tooLong.length ? `\n\nУ записей ${tooLong.map(u => '#' + u).join(', ')} слишком много тегов: части составных тегов не поместились в индекс, они ищутся только по тегу целиком.` : '';
+
+        if (changed === 0) {
+            alert(`Индекс всех записей (${rows.length} шт.) уже актуален, изменения не требуются.${tooLongNote}`);
+            return;
+        }
+
+        btn.textContent = 'Загрузка на сервер...';
+        const b64content = base64encode(JSON.stringify(data));
+        res = await sendRequest('restore', {content: b64content, passwd: true}, apiUrl, login, secretKey);
+        if (res && typeof res === 'object' && res.ok === true) {
+            alert(`Переиндексация завершена\n\nИндекс обновлён у ${changed} из ${rows.length} записей.${tooLongNote}`);
+        } else {
+            showError('Не удалось сохранить новый индекс на сервере\n\nДанные не изменены.\n\nдетали ошибки: [op=restore]', res);
+        }
+    } finally {
+        resetBtn();
+    }
+};
 
 // === Restore backup show form ===
 document.getElementById('restoreBtn').onclick = async (e) => {
@@ -734,7 +1235,12 @@ document.getElementById('closeRestoreBtn').onclick = (e) => {
     switchTo(['loginArea', 'settingsArea', 'actionsArea']);
 }
 
-let restoreContent; //
+/**
+ * Разобранное содержимое выбранного файла бекапа: {date, rows, signature, content[]}.
+ * Заполняется при выборе файла и используется кнопками «Восстановить» и «Расшифровать».
+ * @type {{date?: string, rows?: number, signature?: string, content?: Array<Object>}|string|undefined}
+ */
+let restoreContent = '';
 
 // === Restore file load
 document.getElementById('fileInputBackup').addEventListener('change', async (e) => {
@@ -788,7 +1294,9 @@ document.getElementById('fileInputBackup').addEventListener('change', async (e) 
         return false;
     }
 
-    // Проверка парольной фразы
+    // Проверка парольной фразы: берём СЛУЧАЙНУЮ запись из архива и пробуем расшифровать её
+    // заголовок текущим ключом. Случайная, а не первая, — чтобы повреждение одной конкретной
+    // записи не выдавалось раз за разом за «неподходящую фразу».
     const recNum = rand(0, data.content.length - 1);
     const testText = await decryptText(data.content[recNum].rtitle, aesKey);
     if (testText === '[Corrupted data]' || testText === '[Corrupted data / invalid key]') {
@@ -809,7 +1317,7 @@ document.getElementById('fileInputBackup').addEventListener('change', async (e) 
     const checkSize = (contentSize < serverMaxSize) ? 'OK' : 'ERROR';
 
 
-    info.textContent = `Файл: ${name}\nДата создания: ${data.date}\nЗаписей: ${data.content.length + 1} шт.\nРазмер: ${contentSize}${sizeName} (${checkSize}, сервер принимает до ${serverMaxSize}${sizeName})\nПодпись: ` + data.signature.slice(0, 6) + "..." + data.signature.slice(-6);
+    info.textContent = `Файл: ${name}\nДата создания: ${data.date}\nЗаписей: ${data.content.length} шт.\nРазмер: ${contentSize}${sizeName} (${checkSize}, сервер принимает до ${serverMaxSize}${sizeName})\nПодпись: ` + data.signature.slice(0, 6) + "..." + data.signature.slice(-6);
     restoreContent = data; // сохраним данные для последующей обработки
     updateElements([
         [['doRestoreBtn', 'doDecryptBtn'], 'disabled', false],
@@ -846,6 +1354,11 @@ document.getElementById('doDecryptBtn').onclick = async (e) => {
     switchTo('exportArea');
 }
 
+/**
+ * Сбрасывает состояние формы восстановления бекапа: забывает разобранный файл
+ * и блокирует кнопки действий, чтобы нельзя было применить уже неактуальные данные.
+ * @returns {void}
+ */
 function cleanupRestore() {
     restoreContent = '';
     updateElements([
@@ -862,7 +1375,7 @@ document.getElementById('doRestoreBtn').onclick = async (e) => {
         alert(messagePleaseLoginFirst);
         return;
     }
-    if (restoreContent === '' || !restoreContent.signature || !Array.isArray(restoreContent.content || restoreContent.content.length === 0)) {
+    if (!restoreContent || typeof restoreContent !== 'object' || !restoreContent.signature || !Array.isArray(restoreContent.content) || restoreContent.content.length === 0) {
         alert('Сначала выберите файл бекапа для восстановления!');
         return;
     }
@@ -922,6 +1435,10 @@ document.getElementById('doImportBtn').onclick = async (e) => {
         alert('Не удалось разобрать данные JSON. Проверьте целостность и корректность данных.');
         return;
     }
+    if (!Array.isArray(arr)) {
+        alert('Ожидается JSON-массив записей вида [{"title": ..., "tags": ..., "text": ...}, ...]');
+        return;
+    }
 
     let importedRecords = 0;
     let errorRecords = 0;
@@ -939,11 +1456,18 @@ document.getElementById('doImportBtn').onclick = async (e) => {
     for (const item of arr) {
         i++;
 
+        // Запись без обязательных строковых полей пропускаем, а не падаем посреди импорта
+        if (!item || typeof item !== 'object' || typeof item.title !== 'string' || typeof item.tags !== 'string' || typeof item.text !== 'string') {
+            results.textContent = results.textContent + `${i}. ERROR! - запись пропущена: нет строковых полей title / tags / text\n`;
+            errorRecords++;
+            continue;
+        }
+
         item.tags = item.tags.replace(/[\s,]+$/, ""); // trim для тегов, удалим лишнюю запятую в конце если есть
 
         // Кодируем данные
         const encTitle = await ENC.encodeForIndex(item.title);
-        const encTags = await ENC.encodeForIndex(item.tags);
+        const encTags = await ENC.encodeForIndex(expandTags(item.tags));
         const rEncText = await encryptText(item.text, aesKey);
         const rEncTitle = await encryptText(item.title, aesKey);
         const rEncTags = await encryptText(item.tags, aesKey);
@@ -1015,15 +1539,18 @@ document.getElementById('backupBtn').onclick = async (e) => {
         const res = await sendRequest('backup', {}, apiUrl, login, secretKey);
         if (res && typeof res === 'object' && res.ok === true) {
 
-            // Проверка целостности данных в бекапе
-            const u8 = new Uint8Array([...atob(res.filecontent)].map(c => c.charCodeAt(0)));
+            // Проверка целостности данных в бекапе.
+            // Сервер отдаёт уже зашифрованные записи и не может проверить их читаемость,
+            // поэтому клиент распаковывает архив и пробует расшифровать КАЖДУЮ запись
+            // текущим ключом, а затем сверяет количество с заявленным сервером.
+            // Пользователь должен узнать о повреждении сейчас, а не при восстановлении.
+            const u8 = base64ToUint8(res.filecontent);
             let text = await ungzip(u8);
             try {
                 text = JSON.parse(text);
             } catch (e) {
                 console.warn('Invalid JSON:', text.slice(0, 300) + '...');
                 alert('Ошибка обработки, не валидный JSON в бекапе данных!');
-                resetPasswdBtn();
                 return;
             }
             const backupCount = res.count; // Записей в бекапе по ответу сервера
@@ -1050,9 +1577,8 @@ document.getElementById('backupBtn').onclick = async (e) => {
                 alert(`внимание!\n\nОбнаружено несоответствие количества записей в бекапе!\n\nДолжно быть ${backupCount} шт, по факту ${backupCountReal} шт.`);
             }
 
-            const uint8 = new Uint8Array([...atob(res.filecontent)].map(c => c.charCodeAt(0)));
             const blob = new Blob(
-                [uint8],
+                [u8],
                 {type: "application/gzip"}
             );
 
@@ -1083,7 +1609,13 @@ document.getElementById('backupBtn').onclick = async (e) => {
     }
 }
 
-let exportCopied = false; // флаг, что пользователь скопировал данные экспорта
+/**
+ * Признак того, что пользователь уже скопировал или сохранил результат экспорта.
+ * Если нет — при закрытии формы запрашивается подтверждение, чтобы расшифрованные
+ * данные не были потеряны по неосторожности.
+ * @type {boolean}
+ */
+let exportCopied = false;
 
 // === Export data ===
 document.getElementById('exportBtn').onclick = async (e) => {
@@ -1125,10 +1657,10 @@ document.getElementById('exportBtn').onclick = async (e) => {
             }
             out.value = JSON.stringify(data, null, 2); // заполним textarea
             exportCopied = false;
+            switchTo("exportArea");
         } else {
             showError('Экспорт данных', res);
         }
-        switchTo("exportArea");
     }
 }
 
@@ -1142,12 +1674,16 @@ document.getElementById('closeExportBtn').onclick = (e) => {
 }
 
 // === Export data Copy button
-document.getElementById('copyExportBtn')?.addEventListener('click', () => {
+document.getElementById('copyExportBtn')?.addEventListener('click', async () => {
     const txt = document.getElementById('exportTextArea')?.value || '';
-    const res = navigator.clipboard.writeText(txt);
-    if(res) {
-        alert('Скопировано\n\nСохраните данные (например в TXT файл) для дальнейшего использования');
+    try {
+        await navigator.clipboard.writeText(txt);
+    } catch (err) {
+        console.error('Не удалось скопировать в буфер обмена:', err);
+        alert('Не удалось скопировать в буфер обмена. Воспользуйтесь кнопкой «Сохранить в файл»');
+        return;
     }
+    alert('Скопировано\n\nСохраните данные (например в TXT файл) для дальнейшего использования');
     exportCopied = true;
 });
 
@@ -1190,10 +1726,12 @@ document.getElementById('loginForm').addEventListener('submit', async e => {
 document.getElementById('searchForm').addEventListener('submit', async e => {
     e.preventDefault();
 
-    const query = document.getElementById('searchQuery').value.replace(/[\s,]+$/, ""); // Удалим запятую в конце
+    const rawQuery = document.getElementById('searchQuery').value;
+    const query = rawQuery.replace(/[\s,]+$/, ""); // Удалим запятую в конце
     if (!query) return;
 
-    if (/#\d{1,5}/i.test(query)) {
+    // Синтаксис "#123" — прямой переход к заметке по её uid, без обращения к поиску
+    if (/^#\d{1,5}$/.test(query)) {
         // Пользователь ввел идентификатор записи, откроем сразу заметку
         document.getElementById('searchQuery').value = '';
         await viewNote(query.slice(1));
@@ -1202,10 +1740,51 @@ document.getElementById('searchForm').addEventListener('submit', async e => {
 
     document.getElementById('searchQuery').blur();
 
-    const normalizedQuery = String(query).toLowerCase();
-    const allWords = ['все', 'всё', 'all', 'dct'];
-    const encQuery = (allWords.includes(normalizedQuery)) ? "ALL" : await ENC.encodeForIndex(query);
-    const res = await sendRequest('search', {query: encQuery}, apiUrl, login, secretKey);
+    // Спецзапросы «показать всё». 'dct' — это «все», набранное в латинской раскладке:
+    // частая опечатка, поэтому обрабатывается наравне с остальными.
+    // Все прочие запросы кодируются тем же кодировщиком, что и сохранённые заголовки,
+    // иначе FULLTEXT на сервере ничего не найдёт.
+    const encodeSearchQuery = async (q) => {
+        const allWords = ['все', 'всё', 'all', 'dct'];
+        return allWords.includes(String(q).toLowerCase()) ? "ALL" : await ENC.encodeForIndex(q);
+    };
+    const encQuery = await encodeSearchQuery(query);
+
+    // Сервер отвергает запрос короче 3 символов (см. $opExtra['search'] в api.php). Пустой
+    // код получается, если все слова короче 3 букв — типично для запроса в неправильной
+    // раскладке, где буквы х ъ ж э б ю ё превращаются в знаки препинания и выбрасываются
+    // кодировщиком ("[kt," вместо "хлеб"). Такой запрос сразу не отправляем, а пробуем
+    // другую раскладку.
+    const encQueryValid = encQuery.length >= 3;
+    let res = encQueryValid ? await sendRequest('search', {query: encQuery}, apiUrl, login, secretKey) : null;
+
+    // Ничего не найдено — возможно, запрос набран не в той раскладке (ghbdtn вместо привет).
+    // Пробуем тот же запрос, «перенабранный» в другой раскладке. Если по нему что-то нашлось —
+    // считаем, что ошиблась именно раскладка: исправляем текст в поле поиска и показываем
+    // найденное. Если нет — ведём себя как раньше (показываем исходный результат/ошибку).
+    // Раскладку меняем у исходного текста (без обрезки запятой в конце): запятая — это «б»
+    // в русской раскладке, и "[kt," должно стать "хлеб", а не "хле".
+    const isEmptyResult = r => r && typeof r === 'object' && r.ok === true && (!r.results || !r.results.length);
+    if (!encQueryValid || isEmptyResult(res)) {
+        const altQuery = switchKeyboardLayout(rawQuery.replace(/\s+$/, '')).replace(/[\s,]+$/, '');
+        if (altQuery && altQuery !== query) {
+            const altEncQuery = await encodeSearchQuery(altQuery);
+            if (altEncQuery.length >= 3 && altEncQuery !== encQuery) {
+                const altRes = await sendRequest('search', {query: altEncQuery}, apiUrl, login, secretKey);
+                if (altRes && typeof altRes === 'object' && altRes.ok === true && altRes.results && altRes.results.length) {
+                    if (debugIsOn) console.log(`Поиск: "${query}" -> "${altQuery}" (исправлена раскладка)`);
+                    document.getElementById('searchQuery').value = altQuery;
+                    await showResults(altRes);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Исходный запрос был слишком коротким и в другой раскладке ничего не нашлось —
+    // отправляем его как раньше, чтобы пользователь увидел обычный ответ сервера.
+    if (!res) res = await sendRequest('search', {query: encQuery}, apiUrl, login, secretKey);
+
     if (res && typeof res === 'object' && res.ok === true) {
         await showResults(res);
     } else {
@@ -1214,14 +1793,37 @@ document.getElementById('searchForm').addEventListener('submit', async e => {
 });
 
 
-async function doLogin(passphrase, doNotSave = false) {
+/**
+ * Полный вход в систему: вывод ключей из фразы, обращение к серверу, при необходимости —
+ * регистрация нового аккаунта, и подготовка интерфейса.
+ *
+ * Отдельной «регистрации» в приложении нет: аккаунт однозначно определяется парольной
+ * фразой, поэтому первый вход с новой фразой — это и есть создание аккаунта (если сервер
+ * разрешает саморегистрацию). Как следствие, опечатка в фразе выглядит как «новый пустой
+ * аккаунт», а не как ошибка входа — именно поэтому рядом с полем ввода показываются
+ * иконки-отпечаток фразы ({@link sha256ToIcons}).
+ *
+ * @param {string} passphrase Парольная фраза пользователя.
+ * @param {boolean} [doNotSave=false] Не перезаписывать сохранённую в localStorage фразу.
+ *        Ставится в true при автологине: фраза только что оттуда прочитана, повторно
+ *        шифровать её и лишний раз запрашивать биометрию не нужно.
+ * @param {{skipScoreCheck?: boolean}} [options] skipScoreCheck — не проверять сложность фразы.
+ *        Используется при входе по аппаратному ключу: фраза уже была принята при привязке
+ *        ключа, а настройка «Разрешить простые фразы» на новом устройстве может отличаться.
+ * @returns {Promise<boolean|void>} false — вход не выполнен; при успехе ничего не возвращает.
+ */
+async function doLogin(passphrase, doNotSave = false, options = {}) {
     // Проверка комплексности парольной фразы
     let minScore = 80;
-    if (!unsafePassphrase && scorePassphrase < 80) {
+    if (!options.skipScoreCheck && !unsafePassphrase && scorePassphrase < 80) {
         switchTo(['loginArea', 'settingsArea']);
         alert(`Сложность пароля слишком низкая - ${scorePassphrase}%, должно быть минимум ${minScore}%!\n\nЕсли вы хотите использовать слабые небезопасные пароли - отключите проверку в настройках\n\nРекомендации:\n- длинна - 15 и более символов\n- наличие букв разного регистра\n- наличие цифр\n- наличие спецсимволов (/.?!:&;#@*> и т.д.)\n- не менее 5 уникальных (разных) букв`);
         return false;
     }
+
+    // Любая попытка входа сбрасывает предыдущую сессию: ниже перезаписываются login и ключи,
+    // и при неудаче флаг isLoggedIn не должен остаться от прошлого аккаунта.
+    isLoggedIn = false;
 
     apiUrl = selectApiServer.value;
 
@@ -1235,6 +1837,8 @@ async function doLogin(passphrase, doNotSave = false) {
         serverName.classList.remove('slave-server');
     }
 
+    // Ключи выводятся ЛОКАЛЬНО, до любого обращения к сети: на сервер уйдут только
+    // login и подпись, рассчитанная по secretKey. Сама фраза никуда не отправляется.
     [login, secretKey, aesKey, ENC] = await genKeys(passphrase); // установка глобальных переменных
 
     // Отладка
@@ -1299,7 +1903,10 @@ async function doLogin(passphrase, doNotSave = false) {
 
     isLoggedIn = true; // установим флаг успешного логина
 
-    // Сохраним введенную секретную фразу
+    // Сохраним введенную секретную фразу.
+    // Делается только ПОСЛЕ успешного входа: нет смысла сохранять заведомо ошибочную фразу.
+    // Ключ шифрования берётся из биометрии и нигде не сохраняется, поэтому encData
+    // невозможно расшифровать ни на другом устройстве, ни без подтверждения пользователя.
     if (settingSavePassphrase === '1' && !doNotSave) {
         let bioKey;
         try {
@@ -1321,19 +1928,23 @@ async function doLogin(passphrase, doNotSave = false) {
 
     // Изменения в интерфейсе после инициализации и логина
     updateElements([
-        [['passwdBtn', 'exportBtn', 'backupBtn', 'restoreBtn', 'importBtn', 'terminateAccountBtn'], 'disabled', false],
+        [['passwdBtn', 'fidoBtn', 'exportBtn', 'backupBtn', 'restoreBtn', 'reindexBtn', 'importBtn', 'terminateAccountBtn'], 'disabled', false],
         ['btnLogout', 'classList', 'hidden', 'remove'],
         ['searchQuery', 'value', ''] // очистка поля поиска
     ]);
+
+    // Восстановление состояния после перезагрузки страницы (в том числе после того, как
+    // мобильный браузер выгрузил вкладку из памяти): в sessionStorage лежит последняя
+    // активная область и id открытой/редактируемой заметки. Сами данные там не хранятся.
+    // Читаем ДО checkBackupDate(): та переключает области и перезаписала бы lastSwitch.
+    let lastSwitch = sessionStorageGet('lastSwitch');
+    let lastViewID = sessionStorageGet('lastViewID');
+    let lastEditID = sessionStorageGet('lastEditID');
 
     // проверим и покажем предложение создать бекап, если есть данные
     if (res.records > 0) {
         await checkBackupDate();
     }
-
-    let lastSwitch = sessionStorageGet('lastSwitch');
-    let lastViewID = sessionStorageGet('lastViewID');
-    let lastEditID = sessionStorageGet('lastEditID');
 
     switchTo(['searchArea', 'loginInfo']);
     document.getElementById('searchQuery').focus();
@@ -1349,10 +1960,19 @@ async function doLogin(passphrase, doNotSave = false) {
     }
 }
 
+/**
+ * Отрисовка результатов поиска.
+ *
+ * Сервер возвращает только id и ЗАШИФРОВАННЫЙ заголовок (поле rtitle под именем title),
+ * поэтому каждый заголовок расшифровывается здесь, по одному. Заголовки вставляются
+ * через textContent, а не innerHTML — расшифрованный текст является недоверенным вводом.
+ *
+ * @param {{results: Array<{id: number|string, title: string}>}} res Ответ операции `search`.
+ * @returns {Promise<void>}
+ */
 async function showResults(res) {
     const container = document.getElementById('searchResultsList');
     container.classList.remove('hidden'); // покажем область результатов поиска
-    container.innerHTML = '';
 
     container.innerHTML = "<div class='align-right'><a href='#' id='clearResultLink'>Очистить результаты <svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"currentColor\"><path d=\"M2.344 2.343h-.001a8 8 0 0 1 11.314 11.314A8.002 8.002 0 0 1 .234 10.089a8 8 0 0 1 2.11-7.746Zm1.06 10.253a6.5 6.5 0 1 0 9.108-9.275 6.5 6.5 0 0 0-9.108 9.275ZM6.03 4.97 8 6.94l1.97-1.97a.749.749 0 0 1 1.275.326.749.749 0 0 1-.215.734L9.06 8l1.97 1.97a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06l-1.97 1.97a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734L6.94 8 4.97 6.03a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018Z\"></path></svg></a></div>";
     const clearResultLink = document.getElementById('clearResultLink');
@@ -1365,6 +1985,7 @@ async function showResults(res) {
             container.classList.add('hidden');
         });
     }
+    historyPushUp(); // результаты поиска — отдельный слой для кнопки «Назад»
 
     if (!res || typeof res !== 'object' || !res.results || !res.results.length) {
         const empty = document.createElement('div');
@@ -1375,50 +1996,130 @@ async function showResults(res) {
         return;
     }
 
-    // есть результаты поиска
-    for (const n of res.results) {
+    // Если результат только один - сразу покажем его (экономит пользователю лишний клик).
+    // Список при этом не рисуем, а форму поиска очищаем кликом по «Очистить результаты»,
+    // чтобы при возврате из заметки не показывался устаревший список.
+    if (res.results.length === 1) {
+        if (clearResultLink) clearResultLink.click();
+        await viewNote(res.results[0].id);
+        return;
+    }
+
+    // есть результаты поиска: заголовки расшифровываем параллельно, а не по одному
+    const titles = await Promise.all(res.results.map(n => decryptText(n.title, aesKey)));
+    res.results.forEach((n, i) => {
         const div = document.createElement('div');
         div.className = 'note';
         div.id = `note${n.id}`;
-        const title = await decryptText(n.title, aesKey);
+        const title = titles[i];
         const linkOpen = document.createElement('a');
         linkOpen.href = '#';
         linkOpen.className = 'action-link';
+        linkOpen.dataset.id = n.id; // нужен меню и средней кнопке, см. initNoteLinkMenu()
         linkOpen.textContent = title;
         linkOpen.addEventListener('click', (e) => {
             e.preventDefault();
-            viewNote(n.id);
+            if (e.ctrlKey || e.metaKey) {
+                openNoteInNewTab(n.id);
+            } else {
+                viewNote(n.id);
+            }
         });
         div.append(linkOpen);
         container.appendChild(div);
-    }
-
-    // Если результат только один - сразу покажем его
-    if(res.results.length === 1){
-        document.getElementById('clearResultLink').click(); // очистим форму поиска
-        await viewNote(res.results[0].id);
-    }
-
+    });
 }
 
 // === Добавление ===
 document.getElementById('btnNew').onclick = () => {
     updateElements([
         [['editId', 'editTitleInput', 'editTagsInput', 'editTextInput'], 'value', ''],
-        ['editTextInput', 'defaultValue', ''],
+        [['editId', 'editTitleInput', 'editTagsInput', 'editTextInput'], 'defaultValue', ''],
         ['editTitle', 'textContent', 'Новая запись']
     ]);
-    makeWysiwyg('editTextInput');
-    switchTo('editArea');
-    document.getElementById('editTitleInput').focus();
+    openEditor();
 };
 
-// ==== Нажата кнопка Отмена на странице редактирования
-document.getElementById('btnCancelEdit').onclick = () => {
-    document.getElementById('editForm').reset(); // отмена изменений в текст
+/** Есть ли в форме правки изменения, которые ещё не сохранены. @type {boolean} */
+let editDirty = false;
+/** Идёт сохранение заметки — повторная отправка формы игнорируется. @type {boolean} */
+let editSaving = false;
+
+/**
+ * Открывает форму правки, уже заполненную данными (новая запись — пустая).
+ * Общая точка входа для «Добавить запись», «Правка», F2 и восстановления после перезагрузки.
+ *
+ * Кнопка «Удалить запись» показывается только у сохранённой заметки (есть editId).
+ * Фокус: у новой записи — в заголовок; у существующей — тоже, но только на устройствах
+ * с мышью: на телефоне автофокус сразу открывал бы клавиатуру, закрывая половину текста,
+ * хотя чаще правят тело, а не заголовок.
+ * @returns {void}
+ */
+function openEditor() {
     const id = document.getElementById('editId').value;
+    document.getElementById('btnDeleteNote').classList.toggle('hidden', !id);
+    editDirty = false;
+    setSaveButtonBusy(false);
+    makeWysiwyg('editTextInput');
+    switchTo('editArea');
+    window.scrollTo(0, 0);
+    const finePointer = window.matchMedia && window.matchMedia('(pointer: fine)').matches;
+    if (!id || finePointer) document.getElementById('editTitleInput').focus({preventScroll: true});
+}
+
+/**
+ * Есть ли несохранённые изменения: флаг ставят ввод, вставка и кнопки форматирования
+ * (см. {@link initEditDirtyTracking}), заголовок и теги дополнительно сравниваются
+ * с исходными значениями (их могло изменить автодополнение тегов без события input).
+ * @returns {boolean}
+ */
+function isEditDirty() {
+    const title = document.getElementById('editTitleInput');
+    const tags = document.getElementById('editTagsInput');
+    return editDirty || title.value !== title.defaultValue || tags.value !== tags.defaultValue;
+}
+
+/**
+ * Навешивает отслеживание изменений на форму правки. Вызывается один раз при загрузке:
+ * события всплывают до формы и из textarea, и из визуальной области редактора, которая
+ * пересоздаётся при каждом открытии.
+ * @returns {void}
+ */
+function initEditDirtyTracking() {
+    const form = document.getElementById('editForm');
+    const mark = () => { editDirty = true; };
+    form.addEventListener('input', mark);
+    form.addEventListener('paste', mark);
+    form.addEventListener('drop', mark);
+    form.addEventListener('click', e => {
+        const btn = e.target.closest('.wysiwyg-toolbar button');
+        if (btn && !btn.dataset.mode && !btn.classList.contains('hidden')) mark(); // ⌘ (режим исходника) текст не меняет
+    });
+}
+
+/**
+ * Закрыть форму правки по «Отменить», Esc или кнопке «Назад» браузера.
+ * Подтверждение спрашивается только если что-то действительно изменено.
+ * @returns {boolean} true — форма закрыта.
+ */
+function requestCloseEditor() {
+    if (editSaving) return false;
+    if (isEditDirty() && !confirm('Есть несохранённые изменения. Закрыть без сохранения?')) return false;
+    closeEditor();
+    return true;
+}
+
+/**
+ * Закрывает форму правки без вопросов, отбрасывая изменения: к просмотру заметки,
+ * а для новой записи — на главную.
+ * @returns {void}
+ */
+function closeEditor() {
+    document.getElementById('editForm').reset(); // отмена изменений в текст
+    editDirty = false;
+    const id = document.getElementById('editId').value;
+    sessionStorageRemove('lastEditID');
     if (id) {
-        sessionStorageRemove('lastEditID');
         switchTo('viewArea');
         sessionStorageSet('lastViewID', id);
     } else {
@@ -1427,11 +2128,74 @@ document.getElementById('btnCancelEdit').onclick = () => {
             document.getElementById('searchQuery').focus();
         }
     }
-};
+}
+
+// ==== Нажата кнопка Отмена на странице редактирования
+document.getElementById('btnCancelEdit').onclick = () => requestCloseEditor();
+
+/**
+ * Ctrl+S / Cmd+S / Ctrl+Enter в форме правки — сохранить (вместо «Сохранить страницу» браузера).
+ * requestSubmit() проходит тот же путь, что и кнопка: срабатывает и синхронизация
+ * визуального редактора с textarea (обработчик submit в фазе захвата).
+ * @param {KeyboardEvent} e
+ * @returns {void}
+ */
+function saveHotkeyHandler(e) {
+    if (activeArea !== 'editArea' || !(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (key !== 's' && key !== 'ы' && e.key !== 'Enter') return;
+    e.preventDefault();
+    if (editSaving) return;
+    const form = document.getElementById('editForm');
+    if (form.requestSubmit) form.requestSubmit(document.getElementById('btnSaveEdit'));
+    else document.getElementById('btnSaveEdit').click();
+}
+
+/**
+ * Блокирует кнопку «Сохранить» на время шифрования и запроса, чтобы двойной тап
+ * не создал две одинаковые записи.
+ * @param {boolean} busy
+ * @returns {void}
+ */
+function setSaveButtonBusy(busy) {
+    const btn = document.getElementById('btnSaveEdit');
+    btn.disabled = busy;
+    btn.setAttribute('aria-busy', busy ? 'true' : 'false');
+    btn.querySelector('.btn-label').textContent = busy ? 'Сохранение…' : 'Сохранить';
+}
+
+/**
+ * Передаёт CSS смещение видимой области относительно страницы (переменная --vv-top).
+ * На iOS при открытой клавиатуре видимая область «съезжает» внутри страницы, и прилипшие
+ * к верху панели оказались бы выше экрана; со смещением они остаются у верхнего края.
+ * На Android ту же задачу решает interactive-widget=resizes-content в meta viewport.
+ * @returns {void}
+ */
+function initVisualViewportVars() {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    let scheduled = false;
+    const update = () => {
+        scheduled = false;
+        // При обычной прокрутке и без масштабирования смещение 0 — панели ведут себя как обычные sticky
+        const top = vv.scale > 1.01 ? 0 : Math.max(0, Math.round(vv.offsetTop));
+        document.documentElement.style.setProperty('--vv-top', top + 'px');
+    };
+    const schedule = () => {
+        if (!scheduled) {
+            scheduled = true;
+            requestAnimationFrame(update);
+        }
+    };
+    vv.addEventListener('resize', schedule);
+    vv.addEventListener('scroll', schedule);
+    update();
+}
 
 // Обработка отправка формы добавления / редактирования записи
 document.getElementById('editForm').onsubmit = async e => {
     e.preventDefault();
+    if (editSaving) return; // уже сохраняем (двойной тап, Ctrl+S во время запроса)
     if (debugIsOn) console.log('submit form to server');
     const id = document.getElementById('editId').value;
     const title = document.getElementById('editTitleInput').value;
@@ -1440,11 +2204,38 @@ document.getElementById('editForm').onsubmit = async e => {
 
     tags = tags.replace(/[\s,]+$/, ""); // trim для тегов, удалим лишнюю запятую в конце если есть
 
-    // Проверка, заполнены ли все поля
-    if (!title || !tags || !text) {
-        alert('Все поля должны быть заполнены!');
+    // Проверка, заполнены ли все поля: называем, какие именно, и ставим курсор в первое пустое
+    const missing = [];
+    if (!title.trim()) missing.push(['заголовок', 'editTitleInput']);
+    if (!tags.trim()) missing.push(['теги', 'editTagsInput']);
+    if (!text.trim()) missing.push(['текст', 'editTextInput']);
+    if (missing.length) {
+        alert('Все поля должны быть заполнены! Не заполнено: ' + missing.map(m => m[0]).join(', '));
+        let field = document.getElementById(missing[0][1]);
+        if (field.classList.contains('hidden')) field = field.parentNode.querySelector('.wysiwyg-editor') || field;
+        field.focus();
         return;
     }
+
+    editSaving = true;
+    setSaveButtonBusy(true);
+    try {
+        await saveNote(id, title, tags, text);
+    } finally {
+        editSaving = false;
+        setSaveButtonBusy(false);
+    }
+};
+
+/**
+ * Шифрует заметку и отправляет add/modify; при успехе показывает сохранённую заметку.
+ * @param {string} id uid заметки или '' для новой.
+ * @param {string} title
+ * @param {string} tags
+ * @param {string} text
+ * @returns {Promise<void>}
+ */
+async function saveNote(id, title, tags, text) {
 
     // Кодируем данные
     const encTitle = await ENC.encodeForIndex(title);
@@ -1469,21 +2260,37 @@ document.getElementById('editForm').onsubmit = async e => {
     if (res && typeof res === 'object' && res.ok === true && res.id) {
         localStorageSet('dataChanged_' + login.slice(-3), 'true'); // для предупреждения о бекапе
         // Изменения в форму добавления
+        editDirty = false;
         sessionStorageRemove('lastEditID');
         await viewNote(res.id);
         return;
     }
     showError(operation, res);
-};
+}
 
 // === Удаление ===
+/**
+ * Удаляет заметку на сервере и возвращает пользователя к результатам поиска.
+ * Если в поле поиска остался запрос — поиск повторяется, чтобы удалённая запись
+ * исчезла из списка.
+ * @param {number|string} id uid заметки в рамках текущего пользователя.
+ * @returns {Promise<void>}
+ */
 async function deleteNote(id) {
     if (!confirm("Удалить запись " + id + "?")) return;
     const res = await sendRequest('delete', {id}, apiUrl, login, secretKey);
     if (res && typeof res === 'object' && res.ok === true) {
+        // Очищаем обе формы, чтобы от удалённой записи ничего не осталось
+        editDirty = false;
+        updateElements([
+            [['editId', 'editTitleInput', 'editTagsInput', 'editTextInput'], 'value', ''],
+            [['editId', 'editTitleInput', 'editTagsInput', 'editTextInput'], 'defaultValue', ''],
+            [['viewTitle', 'viewContent', 'viewTags'], 'textContent', '']
+        ]);
+        sessionStorageRemove('lastEditID');
         switchTo(['searchArea', 'loginInfo']);
         if (document.getElementById('searchQuery').value) {
-            await document.getElementById('searchBtn').click();
+            document.getElementById('searchBtn').click();
         } else {
             document.getElementById('searchQuery').focus();
         }
@@ -1493,8 +2300,29 @@ async function deleteNote(id) {
     }
 }
 
+/**
+ * Кнопка «Удалить запись» в форме правки — единственное место, откуда можно удалить заметку.
+ * @returns {Promise<void>}
+ */
+async function onBtnDeleteNoteClick() {
+    const id = document.getElementById('editId').value;
+    if (!id || editSaving) return;
+    await deleteNote(id);
+}
+
 
 // === Просмотр и форма редактирования ===
+/**
+ * Загружает заметку с сервера, расшифровывает её и заполняет СРАЗУ ДВЕ формы:
+ * просмотра и редактирования. Так сделано намеренно — переход «Правка» происходит
+ * мгновенно, без повторного запроса и расшифровки.
+ *
+ * Значения записываются и в `value`, и в `defaultValue`: `defaultValue` задаёт точку,
+ * к которой возвращает form.reset() по кнопке «Отменить».
+ *
+ * @param {number|string} id uid заметки в рамках текущего пользователя.
+ * @returns {Promise<void>}
+ */
 async function viewNote(id) {
 
     /**
@@ -1511,11 +2339,12 @@ async function viewNote(id) {
         let noteTitle = (res.note.rtitle) ? await decryptText(res.note.rtitle, aesKey) : '';
         let noteTags = (res.note.rtags) ? await decryptText(res.note.rtags, aesKey) : '';
 
-        // Обработка текста
+        // Тело заметки хранится в BBCode-подобной разметке; в HTML оно превращается
+        // только для отображения. В форму редактирования уходит исходный текст.
         let noteContentView = bbcodeToHtml(noteContent);
 
         // Заполняем форму редактирования
-        document.getElementById('editTitle').textContent = `Редактирование записи ${id}`;
+        document.getElementById('editTitle').textContent = `Правка записи #${id}`;
         document.getElementById('editId').defaultValue = id;
         document.getElementById('editTitleInput').defaultValue = noteTitle;
         document.getElementById('editTagsInput').defaultValue = noteTags;
@@ -1552,15 +2381,10 @@ async function viewNote(id) {
 
         // Кнопка редактирования
         document.getElementById('btnActionEdit').onclick = () => {
-            makeWysiwyg('editTextInput');
-            switchTo('editArea');
-            document.getElementById('editTitleInput').focus();
+            openEditor();
             sessionStorageRemove('lastViewID'); // "Забудем" ID
             sessionStorageSet('lastEditID', id);
         }
-
-        // Кнопка удаления
-        document.getElementById('btnActionDelete').onclick = () => deleteNote(id);
 
         // Активируем обработчик внутренних ссылок
         initInternalLinks();
@@ -1576,10 +2400,27 @@ async function viewNote(id) {
 
 }
 
+/**
+ * Переключение «страниц» приложения.
+ *
+ * Роутера нет: все экраны присутствуют в DOM одновременно и различаются наличием класса
+ * `hidden`. Функция показывает переданные области и гарантированно прячет все остальные
+ * из списка ниже. Список зашит в коде намеренно — так области, не участвующие в
+ * переключении (например, панель отладки), остаются нетронутыми.
+ *
+ * ВАЖНО: добавили новую область в index.html — допишите её id в массив `ids`,
+ * иначе она не будет скрываться при переходах.
+ *
+ * @param {string|string[]} activeIds Один id или список id областей, которые надо показать.
+ *        Первый элемент считается «главной» областью и запоминается в {@link activeArea}
+ *        и в sessionStorage для восстановления состояния и работы Esc.
+ * @returns {void}
+ */
 function switchTo(activeIds) {
     if (debugIsOn) console.log('switchTo ' + activeIds);
+    closeNoteLinkMenu();
     // Список всех id, с которыми работает функция
-    const ids = ["viewArea", "searchArea", "editArea", "loginArea", "helpArea", "actionsArea", "settingsArea", "exportArea", "importArea", "loginInfo", "passwdArea", "textArea", "restoreArea"];
+    const ids = ["viewArea", "searchArea", "editArea", "loginArea", "helpArea", "actionsArea", "settingsArea", "exportArea", "importArea", "loginInfo", "passwdArea", "textArea", "restoreArea", "fidoArea"];
 
     // Преобразуем параметр в массив, если это не массив
     const activeList = Array.isArray(activeIds) ? activeIds : [activeIds];
@@ -1601,42 +2442,71 @@ function switchTo(activeIds) {
 
     // Запомнить последние активные области
     sessionStorageSet('lastSwitch', activeList[0] || '');
+
+    historyPushUp(); // заглушки в истории для кнопки «Назад», если открылся новый слой
 }
 
+/**
+ * Переводит бинарный буфер в шестнадцатеричную строку нижнего регистра.
+ * @param {ArrayBuffer|Uint8Array} buf
+ * @returns {string} Строка длиной 2 * длина буфера.
+ */
 function bytesToHex(buf) {
     return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * SHA-256 от UTF-8 строки.
+ * @param {string} str
+ * @returns {Promise<string>} Хеш в hex (64 символа).
+ */
 async function sha256(str) {
     const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
     return bytesToHex(buf);
 }
 
+/** Таблица эмодзи для {@link sha256ToIcons}. Вынесена из функции: та вызывается на каждое нажатие клавиши в поле фразы. */
+const ICON_CATEGORIES = [ // Животные (36)
+    ["🐱", "🐶", "🐭", "🐰", "🦊", "🐼", "🐨", "🐯", "🦁", "🐷", "🐸", "🐵", "🦉", "🦅", "🦆", "🦋", "🐠", "🦈",
+        "🐺", "🦬", "🐮", "🐑", "🐐", "🐎", "🦄", "🐍", "🦎", "🦖", "🦕", "🐙", "🦀", "🦞", "🦩", "🐧", "🦢", "🦜", "🦝"],
+
+    // Природа (36)
+    ["🌵", "🌲", "🌴", "🌸", "🌻", "🌼", "🍁", "🍄", "⛰️", "🏔️", "🏝️", "🏜️", "🌞", "🌙", "⭐", "⚡", "🔥", "💎",
+        "🌱", "🌿", "☘️", "🍂", "🌪️", "🌈", "❄️", "💧", "🌊", "⛅", "🌖", "🌋", "🪨", "🌾", "🏞️", "🪵", "🪴", "🫧"],
+
+    // Еда (36)
+    ["🍎", "🍐", "🍊", "🍋", "🍉", "🍇", "🍓", "🍒", "🥝", "🥑", "🌽", "🍔", "🍟", "🍕", "🥐", "🍩", "🍪", "🍯",
+        "🍌", "🍑", "🥭", "🍍", "🍗", "🍖", "🥓", "🌭", "🍣", "🍤", "🍜", "🍝", "🥗", "🥨", "🌮", "🌯", "🍰", "🍫"],
+
+    // Предметы (36)
+    ["💡", "🔧", "🛠", "🔨", "🔑", "🔒", "🧲", "📦", "📌", "📎", "📍", "🖊️", "📘", "📕", "📚", "🧭", "🧱", "🪚",
+        "🔍", "🖋️", "🖱️", "⌨️", "💾", "🖨️", "🧮", "📏", "📐", "📂", "📁", "🧰", "🗜️", "🪛", "🧪", "🧫", "🧬", "📡"],
+
+    // Транспорт (36)
+    ["🚗", "🚕", "🚙", "🚌", "🚎", "🏎️", "🚓", "🚑", "🚒", "🚜", "🚛", "🚚", "🚐", "✈️", "🚁", "🚤", "⛵", "🚀",
+        "🛶", "🚂", "🚆", "🚄", "🚇", "🚈", "🚉", "🛻", "🚍", "🛵", "🏍️", "🛴", "🚲", "🚡", "🚠", "🚝", "🛸", "🛥️"],
+
+    // Развлечения и символы (36)
+    ["🎯", "🎲", "🎮", "🧩", "🏆", "🎵", "🎧", "🎷", "🎺", "🎻", "🎸", "🎹", "📀", "🎥", "🎬", "🎪", "🎭", "🀄",
+        "🎳", "🎱", "🥇", "🥈", "🥉", "🎽", "🎤", "🎼", "🪗", "🥁", "📸", "📹", "🎨", "🎟️", "🎡", "🎢", "🎠", "🎋"]];
+
+/**
+ * Превращает хеш парольной фразы в набор эмодзи — визуальный «отпечаток» фразы.
+ *
+ * Зачем это нужно: аккаунт однозначно задаётся фразой, поэтому опечатка приводит не к
+ * ошибке входа, а к попаданию в другой (пустой) аккаунт. Одинаковые иконки при каждом
+ * входе позволяют пользователю убедиться, что он ввёл именно свою фразу, ещё до отправки
+ * чего-либо на сервер. Сама фраза при этом не раскрывается.
+ *
+ * Алгоритм: для каждой позиции берутся 4 hex-символа хеша на выбор категории и ещё 4
+ * (со сдвигом на 16 символов) на выбор иконки внутри категории; при коллизии иконка
+ * сдвигается вперёд по списку, чтобы все символы в наборе были разными.
+ *
+ * @param {string} hash Хеш в hex; ожидается ровно 64 символа.
+ * @param {number} [iconCount=4] Сколько иконок вернуть.
+ * @returns {string} Строка из эмодзи, либо "🐱🐱🐱🐱" если длина хеша неожиданная.
+ */
 function sha256ToIcons(hash, iconCount = 4) {
-    const CATEGORIES = [ // Животные (36)
-        ["🐱", "🐶", "🐭", "🐰", "🦊", "🐼", "🐨", "🐯", "🦁", "🐷", "🐸", "🐵", "🦉", "🦅", "🦆", "🦋", "🐠", "🦈",
-            "🐺", "🦬", "🐮", "🐑", "🐐", "🐎", "🦄", "🐍", "🦎", "🦖", "🦕", "🐙", "🦀", "🦞", "🦩", "🐧", "🦢", "🦜", "🦝"],
-
-        // Природа (36)
-        ["🌵", "🌲", "🌴", "🌸", "🌻", "🌼", "🍁", "🍄", "⛰️", "🏔️", "🏝️", "🏜️", "🌞", "🌙", "⭐", "⚡", "🔥", "💎",
-            "🌱", "🌿", "☘️", "🍂", "🌪️", "🌈", "❄️", "💧", "🌊", "⛅", "🌖", "🌋", "🪨", "🌾", "🏞️", "🪵", "🪴", "🫧"],
-
-        // Еда (36)
-        ["🍎", "🍐", "🍊", "🍋", "🍉", "🍇", "🍓", "🍒", "🥝", "🥑", "🌽", "🍔", "🍟", "🍕", "🥐", "🍩", "🍪", "🍯",
-            "🍌", "🍑", "🥭", "🍍", "🍗", "🍖", "🥓", "🌭", "🍣", "🍤", "🍜", "🍝", "🥗", "🥨", "🌮", "🌯", "🍰", "🍫"],
-
-        // Предметы (36)
-        ["💡", "🔧", "🛠", "🔨", "🔑", "🔒", "🧲", "📦", "📌", "📎", "📍", "🖊️", "📘", "📕", "📚", "🧭", "🧱", "🪚",
-            "🔍", "🖋️", "🖱️", "⌨️", "💾", "🖨️", "🧮", "📏", "📐", "📂", "📁", "🧰", "🗜️", "🪛", "🧪", "🧫", "🧬", "📡"],
-
-        // Транспорт (36)
-        ["🚗", "🚕", "🚙", "🚌", "🚎", "🏎️", "🚓", "🚑", "🚒", "🚜", "🚛", "🚚", "🚐", "✈️", "🚁", "🚤", "⛵", "🚀",
-            "🛶", "🚂", "🚆", "🚄", "🚇", "🚈", "🚉", "🛻", "🚍", "🛵", "🏍️", "🛴", "🚲", "🚡", "🚠", "🚝", "🛸", "🛥️"],
-
-        // Развлечения и символы (36)
-        ["🎯", "🎲", "🎮", "🧩", "🏆", "🎵", "🎧", "🎷", "🎺", "🎻", "🎸", "🎹", "📀", "🎥", "🎬", "🎪", "🎭", "🀄",
-            "🎳", "🎱", "🥇", "🥈", "🥉", "🎽", "🎤", "🎼", "🪗", "🥁", "📸", "📹", "🎨", "🎟️", "🎡", "🎢", "🎠", "🎋"]];
-
     if (hash.length !== 64) return "🐱🐱🐱🐱";
 
     const result = [];
@@ -1646,8 +2516,8 @@ function sha256ToIcons(hash, iconCount = 4) {
         // Берём по 4 символа для категории
         const catPart = hash.slice(i * 4, i * 4 + 4);
         const catNum = parseInt(catPart, 16);
-        const categoryIndex = catNum % CATEGORIES.length;
-        const category = CATEGORIES[categoryIndex];
+        const categoryIndex = catNum % ICON_CATEGORIES.length;
+        const category = ICON_CATEGORIES[categoryIndex];
 
         // Берём по 4 символа для иконки (со сдвигом)
         const iconPart = hash.slice((i * 4 + 16) % 64, (i * 4 + 20) % 64);
@@ -1669,29 +2539,69 @@ function sha256ToIcons(hash, iconCount = 4) {
 }
 
 
-//// детерминированное шифрование /////
+// =============================================================================================
+// ==== ДЕТЕРМИНИРОВАННОЕ КОДИРОВАНИЕ (поисковый индекс) ========================================
+// =============================================================================================
+// Задача: дать серверу возможность выполнять FULLTEXT-поиск по заголовкам и тегам, не
+// раскрывая ему открытый текст. Обычное шифрование для этого не годится: AES-GCM со
+// случайным IV даёт разный результат при каждом вызове, и сравнить ничего нельзя.
+//
+// Решение: каждый символ слова заменяется на псевдослучайный, но ДЕТЕРМИНИРОВАННЫЙ код из
+// таблицы, построенной по ключу пользователя. Одинаковые слова всегда кодируются одинаково,
+// поэтому MySQL может их сопоставлять, но восстановить текст без ключа нельзя.
+//
+// Ограничения, вытекающие из схемы (см. также encodeWord):
+//  * код символа зависит от его ПОЗИЦИИ в слове, поэтому поиск по середине слова невозможен —
+//    только по началу; отсюда же необходимость expandTags();
+//  * схема не является криптостойкой в строгом смысле: при большом объёме данных она
+//    уязвима к частотному анализу. Это осознанный компромисс ради серверного поиска.
+//    Тело заметки таким способом НЕ обрабатывается — только заголовок и теги.
 
 // ---------- утилиты ----------
+/**
+ * SHA-256 от строки в hex. Дубль {@link sha256}, оставлен для читаемости криптоблока.
+ * @param {string} str
+ * @returns {Promise<string>} 64 hex-символа.
+ */
 async function sha256hex(str) {
     const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
     return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// HMAC-SHA256 -> hex
+/**
+ * HMAC-SHA256 над строкой.
+ * @param {Uint8Array} keyBytes Ключ в виде байтов.
+ * @param {string} msgStr Сообщение (UTF-8).
+ * @returns {Promise<string>} Результат в hex (64 символа).
+ */
 async function hmacSha256Hex(keyBytes, msgStr) {
     const key = await crypto.subtle.importKey('raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
     const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msgStr));
     return Array.from(new Uint8Array(sig)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-// hex -> Uint8Array
+/**
+ * Разбирает hex-строку в массив байтов. Валидность входа не проверяется.
+ * @param {string} hex Строка чётной длины из шестнадцатеричных цифр.
+ * @returns {Uint8Array}
+ */
 function hexToBytes(hex) {
     const out = new Uint8Array(hex.length / 2);
     for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, (i * 2) + 2), 16);
     return out;
 }
 
-// стабильный PRNG по 32-бит seed
+/**
+ * Детерминированный генератор псевдослучайных чисел (mulberry32).
+ *
+ * Нужен именно ВОСПРОИЗВОДИМЫЙ генератор: кодовая таблица должна получаться абсолютно
+ * одинаковой на любом устройстве и в любом браузере, иначе ранее сохранённый индекс
+ * перестанет совпадать с новым и поиск сломается. Math.random() для этого непригоден.
+ * Криптостойкость здесь не требуется и не подразумевается.
+ *
+ * @param {number} seed 32-битное зерно.
+ * @returns {function(): number} Функция, возвращающая число в диапазоне [0, 1).
+ */
 function mulberry32(seed) {
     return function () {
         let t = seed += 0x6D2B79F5;
@@ -1708,6 +2618,17 @@ function mulberry32(seed) {
 - 52*52 двухбуквенных: все пары из a..z A..Z
 Затем детерминированно перетасовываем, seed из (login + secret_key).
 */
+/**
+ * Строит кодовую таблицу пользователя — 2756 кодов (52 однобуквенных + 52*52 двухбуквенных),
+ * детерминированно перетасованных на основе ключа.
+ *
+ * Коды состоят только из латинских букв: результат попадает в FULLTEXT-индекс MySQL,
+ * а цифры, пунктуация и не-ASCII символы обрабатывались бы им непредсказуемо.
+ * Двухбуквенные коды нужны, чтобы алфавита хватило на кириллицу и цифры.
+ *
+ * @param {string} secretKey Ключ, от которого зависит перестановка (в вызове — encryptionKey).
+ * @returns {string[]} Массив из 2756 кодов.
+ */
 function buildCodebook(secretKey) {
     const letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
     const codes = [];
@@ -1738,6 +2659,14 @@ function buildCodebook(secretKey) {
 /*
 Приводим к нижнему регистру — FULLTEXT по умолчанию case-insensitive.
 */
+/**
+ * Нормализация текста перед кодированием.
+ * NFKC приводит визуально одинаковые символы к единой форме (иначе одно и то же слово,
+ * набранное по-разному, дало бы разные коды), lowercase — потому что FULLTEXT в MySQL
+ * регистронезависим, и различать регистр на этапе кодирования бессмысленно.
+ * @param {string} s
+ * @returns {string}
+ */
 function normalizeForFT(s) {
     s = s.normalize('NFKC');            // приведение форм Unicode
     s = s.toLowerCase();               // приводим к нижнему регистру
@@ -1746,11 +2675,22 @@ function normalizeForFT(s) {
 
 
 // ---------- одностороннее кодирование ----------
-/*
-Для каждого символа (буква/цифра) считаем idx = HMAC_SHA256(key2, char) % CODES_LEN,
-и добавляем позиционный сдвиг (p * step) для p>0, где step = (HMAC_SHA256(key3, 'step') % CODES_LEN) | 1
-— нечётный шаг гарантирует «пробег» по всему кольцу.
-*/
+/**
+ * Создаёт состояние детерминированного кодировщика для конкретного ключа.
+ *
+ * Схема: idx = HMAC_SHA256(key2, символ) % CODES_LEN, плюс позиционный сдвиг
+ * (позиция * step) для всех символов кроме первого, где
+ * step = (HMAC_SHA256(key3, 'step') % CODES_LEN) | 1.
+ * Нечётный шаг гарантирует, что сдвиг «пробегает» всё кольцо кодов и не зацикливается
+ * на его части. Позиционный сдвиг нужен, чтобы повторяющиеся буквы внутри слова не давали
+ * одинаковых кодов — иначе структура слова («мама», «тест») читалась бы прямо из индекса.
+ *
+ * key2 и key3 выводятся из общего корня разными солями, чтобы кодирование символов и
+ * вычисление шага не зависели друг от друга.
+ *
+ * @param {string} secretKey Ключ пользователя (в вызове — encryptionKey из {@link genKeys}).
+ * @returns {Promise<{encodeForIndex: function(string): Promise<string>, codesLen: number}>}
+ */
 async function makeEncState(secretKey) {
     const codes = buildCodebook(secretKey);
     const codesLen = codes.length;
@@ -1764,7 +2704,14 @@ async function makeEncState(secretKey) {
     const stepHex = await hmacSha256Hex(key3, 'step');
     let step = (parseInt(stepHex.slice(0, 8), 16) % codesLen) | 1; // нечётный
 
-    // внутри makeEncState(...)
+    /**
+     * Кодирует одно слово посимвольно.
+     * Символ "_" сохраняется как есть и СБРАСЫВАЕТ позицию в 0. Благодаря этому части
+     * составного тега («работа_проект») кодируются так же, как если бы они были отдельными
+     * словами, — на этом построены expandTags() и автодополнение через LIKE на сервере.
+     * @param {string} word
+     * @returns {Promise<string>}
+     */
     async function encodeWord(word) {
         if (!word) return '';
         let out = '';
@@ -1789,6 +2736,24 @@ async function makeEncState(secretKey) {
     }
 
 
+    /**
+     * Кодирует произвольную строку (заголовок, набор тегов или поисковый запрос) в строку
+     * для FULLTEXT-индекса.
+     *
+     * Правила разбора:
+     *  - слова короче MIN_WORD_LENGTH отбрасываются: они всё равно отсекаются MySQL по
+     *    innodb_ft_min_token_size и только раздували бы индекс;
+     *  - "+" и "-" В НАЧАЛЕ слова сохраняются как есть — это операторы MySQL BOOLEAN MODE
+     *    («обязательно есть» / «обязательно нет»), они должны дойти до сервера нетронутыми;
+     *    те же символы внутри слова считаются его частью и кодируются;
+     *  - всё, что не буква, не цифра и не "_", игнорируется.
+     *
+     * Одна и та же функция используется и при сохранении, и при поиске — иначе коды
+     * не совпадут.
+     *
+     * @param {string} raw Исходный текст.
+     * @returns {Promise<string>} Строка кодов, разделённых пробелами.
+     */
     async function encodeForIndex(raw) {
         const norm = normalizeForFT(raw);  // уже NFKC + lowercased
         const MIN_WORD_LENGTH = 3;
@@ -1834,7 +2799,19 @@ async function makeEncState(secretKey) {
     return {encodeForIndex, codesLen};
 }
 
-// Функция генерации ключа AES из passphrase
+/**
+ * Выводит ключ AES-256-GCM из парольной фразы (PBKDF2-HMAC-SHA256, 100 000 итераций).
+ *
+ * Ключ создаётся неэкспортируемым (extractable = false), поэтому получить его байты из
+ * JS невозможно даже при выполнении постороннего кода на странице.
+ *
+ * @param {string} passphrase Фраза или производный от неё материал.
+ * @param {string} aesSalt Соль. В {@link genKeys} это детерминированное значение,
+ *        выведенное из самой фразы: сервер в аутентификации не участвует и хранить
+ *        случайную соль негде. Плата за это — отсутствие уникальной соли на пользователя,
+ *        что компенсируется числом итераций и требованием к сложности фразы.
+ * @returns {Promise<CryptoKey>}
+ */
 async function getAesKey(passphrase, aesSalt) {
     const enc = new TextEncoder();
     const keyMaterial = await crypto.subtle.importKey(
@@ -1859,7 +2836,19 @@ async function getAesKey(passphrase, aesSalt) {
     );
 }
 
-// PBKDF2(SHA-256) -> 32 bytes (256 bits) -> hex(64)
+/**
+ * PBKDF2(SHA-256) -> 32 байта -> hex. Базовый «корневой» материал, из которого
+ * {@link genKeys} выводит login, secretKey, соль и ключ шифрования.
+ *
+ * Большое число итераций здесь — единственный барьер против оффлайн-перебора фразы,
+ * поэтому уменьшать его нельзя: изменение параметра сделает НЕДОСТУПНЫМИ все ранее
+ * сохранённые данные всех пользователей (сменится и ключ, и сам логин).
+ *
+ * @param {string} passphrase
+ * @param {string} loginSalt Соль.
+ * @param {number} [iterations=100000] Количество итераций.
+ * @returns {Promise<string>} 64 hex-символа.
+ */
 async function deriveClientKeyHex(passphrase, loginSalt, iterations = 100000) {
     const enc = new TextEncoder();
     // 1) import raw passphrase as key material
@@ -1886,11 +2875,20 @@ async function deriveClientKeyHex(passphrase, loginSalt, iterations = 100000) {
 }
 
 
-// --- Константы ---
+// --- Константы формата шифротекста ---
+/** Размер блока открытого текста при шифровании. @type {number} */
 const CHUNK_SIZE = 32 * 1024; // 32KB на чанк
-const IV_SIZE = 12;           // IV для AES-GCM (96 бит)
+/** Длина вектора инициализации AES-GCM (96 бит — рекомендованный размер). @type {number} */
+const IV_SIZE = 12;
 
 // --- Вспомогательные функции ---
+/**
+ * Кодирует массив байтов в Base64.
+ * Преобразование идёт блоками по 32768 байт: String.fromCharCode.apply на длинном массиве
+ * переполняет стек аргументов и падает на больших заметках.
+ * @param {Uint8Array} u8
+ * @returns {string}
+ */
 function uint8ToBase64(u8) {
     let binary = '';
     const CHUNK = 0x8000; // конвертация блоками
@@ -1900,6 +2898,12 @@ function uint8ToBase64(u8) {
     return btoa(binary);
 }
 
+/**
+ * Декодирует Base64 в массив байтов.
+ * @param {string} b64
+ * @returns {Uint8Array}
+ * @throws {DOMException} Если строка не является корректным Base64.
+ */
 function base64ToUint8(b64) {
     const binary = atob(b64);
     const len = binary.length;
@@ -1908,7 +2912,20 @@ function base64ToUint8(b64) {
     return u8;
 }
 
-// --- Шифрование ---
+/**
+ * Шифрует текст ключом AES-256-GCM.
+ *
+ * Текст режется на блоки по {@link CHUNK_SIZE} байт, каждый блок шифруется СО СВОИМ
+ * случайным IV. Повторное использование IV в GCM критически ослабляет шифр, поэтому
+ * генерация IV на каждый блок обязательна.
+ *
+ * Формат результата (до Base64), блоки идут подряд:
+ *   [4 байта длины шифротекста, big-endian][12 байт IV][шифротекст, включая тег GCM]
+ *
+ * @param {string} plaintext Открытый текст.
+ * @param {CryptoKey} key Ключ AES-GCM.
+ * @returns {Promise<string>} Шифротекст в Base64 — в таком виде он и хранится в БД.
+ */
 async function encryptText(plaintext, key) {
     const enc = new TextEncoder();
     const textBytes = enc.encode(plaintext);
@@ -1917,7 +2934,7 @@ async function encryptText(plaintext, key) {
     // Разбиваем на части
     for (let offset = 0; offset < textBytes.length; offset += CHUNK_SIZE) {
         const part = textBytes.subarray(offset, offset + CHUNK_SIZE);
-        const iv = await crypto.getRandomValues(new Uint8Array(IV_SIZE));
+        const iv = crypto.getRandomValues(new Uint8Array(IV_SIZE));
         const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
             {name: "AES-GCM", iv},
             key,
@@ -1947,7 +2964,21 @@ async function encryptText(plaintext, key) {
     return uint8ToBase64(result);
 }
 
-// --- Расшифровка ---
+/**
+ * Расшифровывает строку, созданную {@link encryptText}.
+ *
+ * Функция НЕ бросает исключений: при повреждении данных или неподходящем ключе она
+ * возвращает строку-маркер. Это позволяет массовым операциям (проверка бекапа, экспорт,
+ * смена фразы) обработать все записи и показать сводку, а не прерваться на первой битой.
+ *
+ * ВНИМАНИЕ: строки '[Corrupted data]' и '[Corrupted data / invalid key]' сравниваются
+ * ПО ЗНАЧЕНИЮ в нескольких местах кода (проверка бекапа, Text Tools, проверка фразы при
+ * выборе файла). Менять их текст нельзя.
+ *
+ * @param {string} dataB64 Шифротекст в Base64.
+ * @param {CryptoKey} key Ключ AES-GCM.
+ * @returns {Promise<string>} Открытый текст либо строка-маркер ошибки.
+ */
 async function decryptText(dataB64, key) {
     let data;
     try {
@@ -1956,6 +2987,9 @@ async function decryptText(dataB64, key) {
         console.error("Decrypt error: base64ToUint8: " + err);
         return "[Corrupted data]";
     }
+    // Потоковый режим обязателен: блоки режутся по 32 КБ БАЙТ, и многобайтовый символ UTF-8
+    // (кириллица, эмодзи) может оказаться разрезан границей блока. Декодирование каждого блока
+    // по отдельности давало бы на стыках символы U+FFFD.
     const dec = new TextDecoder();
     let pos = 0;
     let result = '';
@@ -1970,10 +3004,10 @@ async function decryptText(dataB64, key) {
         const chunkLen = dv.getUint32(0, false);
         pos += 4;
 
-        const iv = data.slice(pos, pos + IV_SIZE);
+        const iv = data.subarray(pos, pos + IV_SIZE);
         pos += IV_SIZE;
 
-        const ciphertext = data.slice(pos, pos + chunkLen);
+        const ciphertext = data.subarray(pos, pos + chunkLen);
         pos += chunkLen;
 
         let decrypted = '';
@@ -1983,19 +3017,46 @@ async function decryptText(dataB64, key) {
                 key,
                 ciphertext
             );
-            result += dec.decode(decrypted);
+            result += dec.decode(decrypted, {stream: true});
         } catch (err) {
             console.error("Decrypt error: Corrupted data / invalid key");
+            result += dec.decode(); // сбросить незавершённый символ предыдущего блока, если был
             decrypted = "[Corrupted data / invalid key]"; // строку НЕ изменять!
             result += decrypted;
         }
 
     }
 
+    result += dec.decode(); // завершение потока
     return result;
 }
 
 // === Создание подписи запроса ===
+/**
+ * Рассчитывает подпись API-запроса.
+ *
+ * Формат строки для хеширования:
+ *   login:timestamp:operation:secretKey[:id=..][:query=..][:title=..][:rtitle=..][:tags=..][:rtags=..][:text=..]
+ *
+ * Сессий и cookie в приложении нет — подпись одновременно и аутентифицирует пользователя
+ * (secretKey знают только клиент и сервер), и защищает параметры от подмены, а связка с
+ * timestamp защищает от повторной отправки перехваченного запроса.
+ *
+ * КРИТИЧНО: точно такая же строка собирается в api.php (см. блок сборки $sign_string).
+ * Набор полей, их порядок и условие «включать только непустые» должны совпадать
+ * с точностью до символа, иначе сервер ответит bad_signature.
+ * Поля content / backup_sign / passwd / user_secret_key подписью НЕ покрыты.
+ * Поля fido_id / fido_blob / fido_cred / fido_name (операции с аппаратными ключами) — покрыты.
+ *
+ * @param {string} operation Имя операции API.
+ * @param {number} timestamp Unix-время в секундах.
+ * @param {Object|null} data Параметры запроса.
+ * @param {string} [myLogin] Логин; если не задан — берётся глобальный {@link login}.
+ * @param {string} [mySecretKey] Ключ; если не задан — берётся глобальный {@link secretKey}.
+ *        Явная передача нужна операциям, работающим от имени ДРУГОГО аккаунта
+ *        (регистрация и перенос данных при смене парольной фразы).
+ * @returns {Promise<string>} Подпись sha256 в hex.
+ */
 async function makeSignature(operation, timestamp, data, myLogin = '', mySecretKey = '') {
     let extra = '';
 
@@ -2012,6 +3073,10 @@ async function makeSignature(operation, timestamp, data, myLogin = '', mySecretK
         if (data.tags) parts.push('tags=' + data.tags);
         if (data.rtags) parts.push('rtags=' + data.rtags);
         if (data.text) parts.push('text=' + data.text);
+        if (data.fido_id) parts.push('fido_id=' + data.fido_id);
+        if (data.fido_blob) parts.push('fido_blob=' + data.fido_blob);
+        if (data.fido_cred) parts.push('fido_cred=' + data.fido_cred);
+        if (data.fido_name) parts.push('fido_name=' + data.fido_name);
         if (parts.length) extra = ':' + parts.join(':');
     }
 
@@ -2022,31 +3087,62 @@ async function makeSignature(operation, timestamp, data, myLogin = '', mySecretK
 }
 
 // === AJAX ===
+/**
+ * Единственная точка обращения к серверу: собирает payload, подписывает его и отправляет POST.
+ *
+ * Никогда не бросает исключений — сетевые ошибки и неверный JSON превращаются в объект
+ * вида {ok: false, error, msg}, чтобы вызывающий код обрабатывал их так же, как ошибки API.
+ *
+ * @param {string} operation Имя операции API (login, search, add, modify, get, delete,
+ *        gettags, export, backup, restore, signup, terminate, fido_add, fido_list, fido_del,
+ *        а также анонимная fido_fetch — для неё login и подпись сервером не проверяются).
+ * @param {Object|null} data Дополнительные параметры операции.
+ * @param {string} apiUrl Полный URL api.php выбранного сервера.
+ * @param {string} login Логин, от имени которого выполняется запрос.
+ * @param {string} [mySecretKey] Ключ подписи; по умолчанию — глобальный secretKey.
+ * @returns {Promise<Object>} Разобранный ответ сервера либо объект с ok:false.
+ */
 async function sendRequest(operation, data, apiUrl, login, mySecretKey = '') {
     if (debugIsOn) console.log(`sendRequest('${operation}',...)`);
     const timestamp = Math.floor(Date.now() / 1000);
     const sign = await makeSignature(operation, timestamp, data, login, mySecretKey);
     const payload = {login, timestamp, operation, sign, ...(data || {})};
+    const body = JSON.stringify(payload); // сериализуем один раз: и для проверки размера, и для отправки
 
-    if (isPayloadTooLarge(payload, serverMaxInput)) {
-        const sizeMB = (new TextEncoder().encode(JSON.stringify(payload)).length / (1024 * 1024)).toFixed(2);
+    // Предварительная проверка размера на клиенте: сервер отвергнет слишком большой запрос
+    // с кодом 413, но при плохом канале пользователь успеет впустую отправить мегабайты.
+    const byteLength = new TextEncoder().encode(body).length;
+    if (byteLength > serverMaxInput) {
+        const sizeMB = (byteLength / (1024 * 1024)).toFixed(2);
         const msg = `Размер данных для отправки на сервер слишком большой (~${sizeMB} МБ)\n\n` +
             `Сервер принимает не более ${serverMaxInput / (1024*1024)} МБ.`;
         return { ok: false, error: "payload_too_large_locally", msg: msg };
     }
 
     if (debugIsOn === true) document.getElementById('debug').textContent += "\nЗапрос => " + JSON.stringify(payload, null, 2) + "\n";
-    let res;
+
+    // Таймаут: иначе запрос к «зависшему» серверу ждал бы ответа бесконечно
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let text;
     try {
-        res = await fetch(apiUrl, {
+        const res = await fetch(apiUrl, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(payload),
+            body,
+            signal: controller.signal,
         });
+        text = await res.text();
     } catch (e) {
-        return {ok: false, error: "request_failed", msg: `Request to server ${apiUrl} failed `};
+        const timedOut = e && e.name === 'AbortError';
+        return {
+            ok: false,
+            error: "request_failed",
+            msg: timedOut ? `Request to server ${apiUrl} timed out (${REQUEST_TIMEOUT_MS / 1000} s)` : `Request to server ${apiUrl} failed `
+        };
+    } finally {
+        clearTimeout(timer);
     }
-    const text = await res.text();
     if (debugIsOn === true) document.getElementById('debug').textContent += "\nОтвет <= " + text + "\n";
     try {
         return JSON.parse(text);
@@ -2056,14 +3152,39 @@ async function sendRequest(operation, data, apiUrl, login, mySecretKey = '') {
     }
 }
 
+/**
+ * Преобразует BBCode-подобную разметку заметки в HTML для отображения.
+ *
+ * Тело заметки хранится и редактируется именно в этой разметке — HTML в БД не попадает.
+ * Результат вставляется через innerHTML, поэтому порядок операций критичен: СНАЧАЛА
+ * экранируются &, < и >, и только потом генерируются собственные теги. Любая новая замена
+ * должна добавляться после экранирования, иначе появится XSS.
+ *
+ * Кавычки экранируются вместе с &, <, >, поэтому значение внутри [url=...] не может
+ * «вырваться» из атрибута href. Схемы javascript:/data:/vbscript: в ссылках заменяются на "#"
+ * ({@link safeHref}). Дополнительно всё это страхует строгая CSP в index.html
+ * (script-src 'self', без 'unsafe-inline'). Якоря [id=...] получают префикс "anchor-",
+ * чтобы текст заметки не мог подменить id служебных элементов страницы.
+ *
+ * Поддерживаются: [b] [i] [u] [s] [small] [h3] [h4] [hr] [ol] [ul] [li] [code] [quote]
+ * [center] [justify] [url=...] [link=...] [id=...], а также автолинковка http/https.
+ * Особые случаи ссылок:
+ *   [url=#123]  — переход к другой заметке (класс internal-link, см. handleInternalClick);
+ *   [url=#имя]  — якорь внутри текущей заметки;
+ *   ссылки на известные облачные хранилища получают класс с иконкой.
+ *
+ * @param {string} input Текст заметки в разметке.
+ * @returns {string} HTML.
+ */
 function bbcodeToHtml(input) {
     if (!input) return "";
 
-    // 0. Экранируем HTML для защиты от XSS
+    // 0. Экранируем HTML для защиты от XSS (кавычки — чтобы нельзя было выйти за пределы атрибута)
     let text = input
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
 
     // 1. Переводы строк → <br>\n
     text = text.replace(/\r?\n/g, "<br>\n");
@@ -2092,6 +3213,7 @@ function bbcodeToHtml(input) {
         {re: /\[i](.*?)\[\/i]/gis, to: "<i>$1</i>"},
         {re: /\[u](.*?)\[\/u]/gis, to: "<u>$1</u>"},
         {re: /\[s](.*?)\[\/s]/gis, to: "<s>$1</s>"},
+        {re: /\[small](.*?)\[\/small]/gis, to: "<small>$1</small>"},
         {re: /\[hr]/gi, to: "<hr>"},
         {re: /\[ol](.*?)\[\/ol]/gis, to: "<ol>$1</ol>"},
         {re: /\[ul](.*?)\[\/ul]/gis, to: "<ul>$1</ul>"},
@@ -2106,7 +3228,7 @@ function bbcodeToHtml(input) {
        // },
         {
             re: /\[id=([^\]]+)]/gis,
-            to: '<span id="$1" class="link-id"></span>'
+            to: '<span id="anchor-$1" class="link-id"></span>'
         },
         {
             // Внутренние ссылки на другие статьи
@@ -2116,7 +3238,7 @@ function bbcodeToHtml(input) {
         {
             // Внутренние ссылки внутри одного документа
             re: /\[url=#([0-9a-z_-]+)](.*?)\[\/url]/gis,
-            to: '<a href="#$1" class="internal-href">$2</a>'
+            to: '<a href="#anchor-$1" class="internal-href">$2</a>'
         },
         {
             // Ссылки на загрузку файлов
@@ -2125,11 +3247,11 @@ function bbcodeToHtml(input) {
         },
         {
             re: /\[url=([^\]]+)](.*?)\[\/url]/gis,
-            to: '<a href="$1" target="_blank" rel="noopener noreferrer">$2</a>'
+            to: (m, href, label) => `<a href="${safeHref(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`
         },
         {
             re: /\[link=([^\]]+)](.*?)\[\/link]/gis,
-            to: '<a href="$1" target="_blank" rel="noopener noreferrer">$2</a>'
+            to: (m, href, label) => `<a href="${safeHref(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`
         },
 
     ];
@@ -2141,7 +3263,37 @@ function bbcodeToHtml(input) {
     return text;
 }
 
+/**
+ * Отсекает ссылки с исполняемыми схемами (javascript:, data:, vbscript:) — такие заменяются
+ * на "#". Остальные значения возвращаются как есть: относительные пути, http(s), mailto и т.п.
+ * Пробелы и управляющие символы перед проверкой убираются, иначе "java\tscript:" прошёл бы.
+ * @param {string} href Значение из [url=...] (уже HTML-экранированное).
+ * @returns {string}
+ */
+function safeHref(href) {
+    const probe = String(href).replace(/[\s\u0000-\u001f]+/g, '').toLowerCase();
+    return /^(javascript|data|vbscript):/.test(probe) ? '#' : href;
+}
+
 // === Универсальный autocomplete для тегов по ID ===
+/**
+ * Подключает к текстовому полю автодополнение по уже существующим тегам пользователя.
+ *
+ * Как это работает при полном шифровании: клиент кодирует введённый фрагмент тем же
+ * детерминированным кодом, что и сохранённые теги, сервер выполняет LIKE '%код%' по
+ * поисковому полю и возвращает ЗАШИФРОВАННЫЕ наборы тегов подходящих заметок; клиент
+ * расшифровывает их и уже локально отбирает подходящие теги. Сервер при этом не узнаёт
+ * ни фрагмента, ни результата.
+ *
+ * Из-за позиционного сдвига в кодировщике совпадение возможно только по НАЧАЛУ слова.
+ * Составные теги ищутся по частям благодаря {@link expandTags}.
+ *
+ * Выпадающий список добавляется в document.body и позиционируется вручную: внутри формы
+ * его обрезал бы overflow родительских контейнеров.
+ *
+ * @param {string} inputId id элемента <input>/<textarea>, к которому подключается подсказка.
+ * @returns {void}
+ */
 function initTagAutocomplete(inputId) {
     const inputElem = document.getElementById(inputId);
     if (!inputElem) {
@@ -2156,7 +3308,13 @@ function initTagAutocomplete(inputId) {
 
     let activeIndex = -1; // индекс текущего выделенного элемента
     let currentSuggestions = [];
+    let inputSeq = 0; // номер последнего ввода: ответ на более ранний ввод отбрасывается
 
+    /**
+     * Совмещает выпадающий список с полем ввода. Вызывается перед каждым показом и на resize,
+     * так как блок лежит в body и сам за полем не следует.
+     * @returns {void}
+     */
     function positionBox() {
         const rect = inputElem.getBoundingClientRect();
         suggestionBox.style.left = rect.left + window.scrollX + 'px';
@@ -2165,11 +3323,20 @@ function initTagAutocomplete(inputId) {
     }
 
     // --- Кеш для autocomplete ---
+    // Каждый запрос подсказок — это сетевой вызов плюс расшифровка десятков записей,
+    // поэтому результаты кешируются на короткое время. Короткий TTL нужен, чтобы только
+    // что созданные теги появлялись в подсказках почти сразу.
+    // Map сохраняет порядок вставки, что позволяет реализовать вытеснение по LRU.
     const TAG_CACHE = new Map(); // key -> {time, data}
     const TAG_CACHE_TTL = 10_000; // 10 секунд
     const TAG_CACHE_MAX = 100;
 
-// Получение из кеша
+    /**
+     * Читает подсказки из кеша с проверкой TTL; при попадании переносит запись
+     * в конец Map (обновление позиции для LRU).
+     * @param {string} key Фрагмент тега.
+     * @returns {string[]|null} null — промах или устаревшая запись.
+     */
     function tagCacheGet(key) {
         const item = TAG_CACHE.get(key);
         if (!item) return null;
@@ -2187,7 +3354,12 @@ function initTagAutocomplete(inputId) {
         return item.data;
     }
 
-// Запись в кеш
+    /**
+     * Кладёт подсказки в кеш, вытесняя самую старую запись при переполнении.
+     * @param {string} key Фрагмент тега.
+     * @param {string[]} data Найденные теги.
+     * @returns {void}
+     */
     function tagCacheSet(key, data) {
         TAG_CACHE.set(key, {time: Date.now(), data});
 
@@ -2199,6 +3371,13 @@ function initTagAutocomplete(inputId) {
         }
     }
 
+    /**
+     * Получает и расшифровывает список тегов, подходящих под фрагмент.
+     * Ограничения длины совпадают с проверками схемы операции `gettags` на сервере:
+     * слишком короткий фрагмент дал бы почти всю базу, слишком длинный будет отвергнут.
+     * @param {string} fragment Последнее слово, которое набирает пользователь.
+     * @returns {Promise<string[]>} Уникальные теги в исходном написании.
+     */
     async function fetchTags(fragment) {
         if (!fragment || fragment.length < 3 || fragment.length > 15) return [];
 
@@ -2209,8 +3388,7 @@ function initTagAutocomplete(inputId) {
             const encQuery = await ENC.encodeForIndex(fragment);
             const res = await sendRequest('gettags', {query: encQuery}, apiUrl, login, secretKey);
 
-            const encryptedTagsList = Array.isArray(res) ? res :
-                (res && Array.isArray(res.tags) ? res.tags : []);
+            const encryptedTagsList = (res && Array.isArray(res.tags)) ? res.tags : [];
 
             const lowerFragment = fragment.trim().toLowerCase();
             const matchedTags = new Map();
@@ -2243,20 +3421,34 @@ function initTagAutocomplete(inputId) {
     }
 
 
+    /**
+     * Обработчик ввода: подсказки ищутся только для последнего слова в поле
+     * (теги разделяются запятой или пробелом).
+     * @returns {Promise<void>}
+     */
     async function onInput() {
         const value = inputElem.value;
         const parts = value.split(/[ ,]/).map(s => s.trim());
         const last = parts[parts.length - 1] || '';
+        const seq = ++inputSeq;
         if (last.length < 3) {
             suggestionBox.style.display = 'none';
             return;
         }
         const suggestions = await fetchTags(last);
+        if (seq !== inputSeq) return; // пока ждали ответ, пользователь продолжил ввод
         currentSuggestions = suggestions;
         activeIndex = -1;
         renderSuggestions(suggestions);
     }
 
+    /**
+     * Отрисовывает список подсказок.
+     * Используется mousedown, а не click: click срабатывает уже после blur поля ввода,
+     * к этому моменту список успевает скрыться и выбор не проходит.
+     * @param {string[]} list
+     * @returns {void}
+     */
     function renderSuggestions(list) {
         suggestionBox.innerHTML = '';
         if (!list.length) {
@@ -2280,6 +3472,12 @@ function initTagAutocomplete(inputId) {
         suggestionBox.style.display = 'block';
     }
 
+    /**
+     * Подставляет выбранный тег вместо последнего набираемого слова и добавляет
+     * разделитель, чтобы можно было сразу вводить следующий тег.
+     * @param {string} tag
+     * @returns {void}
+     */
     function selectTag(tag) {
         const parts = inputElem.value.split(/[ ,]/).map(s => s.trim());
         parts[parts.length - 1] = tag;
@@ -2289,6 +3487,13 @@ function initTagAutocomplete(inputId) {
     }
 
     // === управление клавиатурой ===
+    /**
+     * Клавиатурная навигация по подсказкам: стрелки, Enter — выбрать, Escape — закрыть.
+     * Обработчик молча выходит, если список скрыт, чтобы не перехватывать Enter
+     * при обычной отправке формы.
+     * @param {KeyboardEvent} e
+     * @returns {void}
+     */
     function onKeyDown(e) {
         const items = suggestionBox.querySelectorAll('.autocomplete-item');
         if (!items.length || suggestionBox.style.display === 'none') return;
@@ -2319,6 +3524,11 @@ function initTagAutocomplete(inputId) {
         }
     }
 
+    /**
+     * Переносит подсветку на текущий выбранный элемент списка.
+     * @param {NodeListOf<Element>} items
+     * @returns {void}
+     */
     function updateActiveItem(items) {
         items.forEach((item, i) => {
             item.classList.toggle('active', i === activeIndex);
@@ -2338,10 +3548,13 @@ function initTagAutocomplete(inputId) {
 }
 
 /**
- * Прокручивает список, чтобы активный элемент был видимым
- * @param {string} inputId - ID input'а (для поиска .autocomplete-box)
+ * Прокручивает выпадающий список подсказок так, чтобы выбранный стрелками элемент
+ * оставался в видимой части. Блок ищется по id вида `autocomplete-<inputId>` —
+ * такой же формируется в {@link initTagAutocomplete}, поэтому на странице может
+ * одновременно работать несколько независимых автодополнений.
+ * @param {string} inputId id поля ввода, к которому относится список.
+ * @returns {void}
  */
-// В main.js, обновите scrollToActive с логами
 function scrollToActive(inputId) {
 
     const boxId = `autocomplete-${inputId}`; // Уникальный ID, как в initTagAutocomplete
@@ -2375,6 +3588,15 @@ function scrollToActive(inputId) {
     }
 }
 
+/**
+ * Превращает строку тегов в набор <span> для отображения под заметкой.
+ * Результат вставляется через innerHTML, поэтому потенциально опасные символы
+ * вырезаются, а не экранируются — в тегах они всё равно не нужны.
+ * По готовым элементам работает делегированный обработчик, запускающий поиск по тегу.
+ * @param {string} tagsString Расшифрованные теги через запятую или пробел.
+ * @param {string} [myClass='tag-label'] CSS-класс для каждого тега.
+ * @returns {string} HTML.
+ */
 function formatTags(tagsString, myClass = 'tag-label') {
     if (!tagsString) return "";
 
@@ -2391,6 +3613,14 @@ function formatTags(tagsString, myClass = 'tag-label') {
     return tags.map(tag => `<span class="${myClass}">${tag}</span>`).join("");
 }
 
+/**
+ * Форматирует дату/время из MySQL по маске в стиле PHP-функции date().
+ * Пробел в строке заменяется на "T", иначе Safari отказывается разбирать такую дату.
+ * Поддерживаемые символы маски: Y y m d H i s.
+ * @param {string} strDateTime Строка вида "2025-01-31 14:05:00".
+ * @param {string} format Маска, например 'd.m.y H:i'.
+ * @returns {string} Пустая строка, если дата не задана.
+ */
 function formatDate(strDateTime, format) {
     if (!strDateTime) return '';
     const date = new Date(strDateTime.replace(" ", "T"));
@@ -2409,6 +3639,12 @@ function formatDate(strDateTime, format) {
     return format.replace(/[YymdHis]/g, (m) => map[m]);
 }
 
+/**
+ * Включает обработку ссылок на другие заметки в только что отрисованном тексте.
+ * Вызывается после каждой отрисовки, поэтому старый обработчик предварительно снимается —
+ * иначе на одном элементе накопятся дубли и заметка откроется несколько раз.
+ * @returns {void}
+ */
 function initInternalLinks() {
     // Находим все ссылки с классом internal-link
     const links = document.querySelectorAll('a.internal-link');
@@ -2419,15 +3655,211 @@ function initInternalLinks() {
     });
 }
 
+/**
+ * Переход по внутренней ссылке [url=#123]: открывает заметку, не покидая страницу.
+ * С Ctrl (Cmd на Mac) — в новой вкладке, как обычные ссылки.
+ * @this {HTMLAnchorElement}
+ * @param {MouseEvent} e
+ * @returns {Promise<void>}
+ */
 async function handleInternalClick(e) {
     e.preventDefault();
     const id = parseInt(this.dataset.id, 10);
-    if (!isNaN(id)) {
+    if (isNaN(id)) return;
+    if (e.ctrlKey || e.metaKey) {
+        openNoteInNewTab(id);
+    } else {
         await viewNote(id);
     }
 }
 
+// === Открытие заметки в новой вкладке без повторного ввода фразы ===
+//
+// Ключи живут только в памяти вкладки, поэтому новая вкладка просит фразу у открывшей:
+//   1) openNoteInNewTab() открывает страницу с меткой #handoff и запоминает окно;
+//   2) новая вкладка (requestHandoff) шлёт открывшей 'smemo:ready';
+//   3) handoffRequestHandler() отвечает фразой — один раз и только окну, которое открыл сам;
+//   4) loginByHandoff() выполняет обычный вход и показывает заметку.
+// Фраза передаётся через postMessage в пределах своего origin: в хранилища, URL
+// и на сервер она не попадает. id заметки в URL тоже не пишется.
+
+/**
+ * Открывает заметку в новой вкладке. Вызывать только из обработчика действия
+ * пользователя, иначе браузер заблокирует вкладку.
+ * @param {number} id
+ * @returns {void}
+ */
+function openNoteInNewTab(id) {
+    // noopener ставить нельзя: новой вкладке нужен window.opener, чтобы запросить фразу
+    const tab = window.open(location.pathname + location.search + '#handoff', '_blank');
+    if (!tab) {
+        alert('Браузер не дал открыть новую вкладку. Разрешите всплывающие окна для этого сайта.');
+        return;
+    }
+    pendingTabs.set(tab, id);
+}
+
+/**
+ * Отвечает фразой на запрос вкладки, открытой через {@link openNoteInNewTab}.
+ * @param {MessageEvent} e
+ * @returns {void}
+ */
+function handoffRequestHandler(e) {
+    if (e.origin !== location.origin || e.data !== 'smemo:ready' || !pendingTabs.has(e.source)) return;
+    const id = pendingTabs.get(e.source);
+    pendingTabs.delete(e.source); // второй раз (например, после F5 в той вкладке) не отвечаем
+    if (!isLoggedIn) return;
+    e.source.postMessage({
+        type: 'smemo:handoff',
+        id,
+        login,
+        apiUrl,
+        passphrase: document.getElementById('passphrase').value
+    }, location.origin);
+}
+
+/**
+ * Запрашивает фразу у вкладки, открывшей эту.
+ * @returns {Promise<{id: number, login: string, apiUrl: string, passphrase: string}|null>}
+ *          null — открывшей вкладки нет или она не ответила за 5 секунд.
+ */
+function requestHandoff() {
+    const parent = window.opener;
+    if (!parent) return Promise.resolve(null);
+    return new Promise((resolve) => {
+        const finish = (data) => {
+            clearTimeout(timer);
+            window.removeEventListener('message', onMessage);
+            window.opener = null; // связь между вкладками больше не нужна
+            resolve(data);
+        };
+        const onMessage = (e) => {
+            if (e.origin === location.origin && e.source === parent && e.data && e.data.type === 'smemo:handoff') {
+                finish(e.data);
+            }
+        };
+        const timer = setTimeout(() => finish(null), 5000);
+        window.addEventListener('message', onMessage);
+        parent.postMessage('smemo:ready', location.origin);
+    });
+}
+
+/**
+ * Вход в новой вкладке с фразой из открывшей её вкладки и показ нужной заметки.
+ * @returns {Promise<boolean>} false — фразу получить не удалось, нужен обычный вход.
+ */
+async function loginByHandoff() {
+    // Метку убираем сразу: после F5 вкладка должна вести себя как обычная
+    history.replaceState(history.state, '', location.pathname + location.search);
+    const data = await requestHandoff();
+    // Поле фразы в открывшей вкладке могли изменить уже после входа. Тогда фраза не
+    // соответствует аккаунту, и doLogin() предложил бы зарегистрировать новый.
+    if (!data || (await genKeys(data.passphrase))[0] !== data.login) return false;
+
+    selectApiServer.value = data.apiUrl; // в другой вкладке могли выбрать другой сервер
+    // sessionStorage — копия из открывшей вкладки, в ней её заметка. Подставляем свою:
+    // doLogin() откроет её так же, как после перезагрузки страницы.
+    sessionStorageSet('lastSwitch', 'viewArea');
+    sessionStorageSet('lastViewID', data.id);
+    sessionStorageRemove('lastEditID');
+
+    const field = document.getElementById('passphrase');
+    field.value = data.passphrase;
+    field.dispatchEvent(new Event('input', {bubbles: true})); // иконки и оценка сложности
+    await doLogin(data.passphrase, true, {skipScoreCheck: true});
+    return true;
+}
+
+/**
+ * Меню по правому клику и открытие средней кнопкой для ссылок на заметки: внутренних ссылок
+ * в тексте и результатов поиска. Обработчики висят на контейнерах, содержимое которых
+ * перерисовывается, поэтому вызывается один раз при загрузке.
+ * @returns {void}
+ */
+function initNoteLinkMenu() {
+    const noteId = (e) => {
+        const link = e.target.closest('a.internal-link, a.action-link[data-id]');
+        return link ? parseInt(link.dataset.id, 10) : NaN;
+    };
+    for (const containerId of ['viewContent', 'searchResultsList']) {
+        const container = document.getElementById(containerId);
+        container.addEventListener('contextmenu', (e) => {
+            const id = noteId(e);
+            if (isNaN(id)) return; // на остальном тексте — обычное меню браузера
+            e.preventDefault();
+            showNoteLinkMenu(id, e.clientX, e.clientY);
+        });
+        container.addEventListener('auxclick', (e) => {
+            const id = noteId(e);
+            if (e.button !== 1 || isNaN(id)) return;
+            e.preventDefault();
+            openNoteInNewTab(id);
+        });
+    }
+    document.addEventListener('pointerdown', (e) => {
+        if (!e.target.closest('#noteLinkMenu')) closeNoteLinkMenu();
+    });
+    window.addEventListener('scroll', closeNoteLinkMenu, {passive: true});
+    window.addEventListener('resize', closeNoteLinkMenu);
+    window.addEventListener('blur', closeNoteLinkMenu);
+}
+
+/**
+ * Показывает меню внутренней ссылки у курсора, не давая ему выйти за край экрана.
+ * @param {number} id id заметки, на которую ведёт ссылка.
+ * @param {number} x
+ * @param {number} y
+ * @returns {void}
+ */
+function showNoteLinkMenu(id, x, y) {
+    closeNoteLinkMenu();
+    const menu = document.createElement('div');
+    menu.id = 'noteLinkMenu';
+    menu.setAttribute('role', 'menu');
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.setAttribute('role', 'menuitem');
+    item.textContent = 'Открыть в новой вкладке';
+    item.addEventListener('click', () => {
+        closeNoteLinkMenu();
+        openNoteInNewTab(id);
+    });
+    menu.append(item);
+    document.body.append(menu);
+    menu.style.left = Math.max(0, Math.min(x, document.documentElement.clientWidth - menu.offsetWidth)) + 'px';
+    menu.style.top = Math.max(0, Math.min(y, window.innerHeight - menu.offsetHeight)) + 'px';
+    item.focus({preventScroll: true});
+}
+
+/**
+ * Закрывает меню внутренней ссылки.
+ * @returns {boolean} true — меню было открыто.
+ */
+function closeNoteLinkMenu() {
+    const menu = document.getElementById('noteLinkMenu');
+    if (!menu) return false;
+    menu.remove();
+    return true;
+}
+
 // WYSIWYG editor
+/**
+ * Превращает обычную <textarea> в визуальный редактор.
+ *
+ * Устройство: textarea НЕ удаляется, а прячется рядом с contentEditable-областью внутри
+ * общей обёртки и продолжает служить хранилищем значения. Благодаря этому продолжают
+ * работать form.reset(), обычная отправка формы и режим «исходного кода» — кнопка ⌘
+ * просто показывает textarea вместо визуальной области.
+ *
+ * Формат хранения — BBCode-подобная разметка; преобразование в обе стороны выполняют
+ * внутренние bbToHtml() и htmlToBb(). Синхронизация «визуальная область -> textarea»
+ * навешивается на submit формы с {capture: true}, чтобы отработать раньше обработчика
+ * отправки. Этот обработчик обязательно снимается в {@link destroyWysiwyg}, иначе при
+ * повторной инициализации накопятся дубли и текст будет обработан несколько раз.
+ *
+ * @param {string} id id элемента <textarea>.
+ * @returns {void}
+ */
 function makeWysiwyg(id) {
     //alert('debug: makeWysiwyg '+id);
     const textarea = document.getElementById(id);
@@ -2445,6 +3877,7 @@ function makeWysiwyg(id) {
         {label: '<em>i</em>', tag: 'i'},
         {label: '<u>U</u>', tag: 'u'},
         {label: '<s>S</s>', tag: 's'},
+        {label: '<small>мелк.</small>', tag: 'small', title: 'Маленький текст'},
         {label: '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" class="rotate90">\n' +
                 '  <path d="M10.896 2H8.75V.75a.75.75 0 0 0-1.5 0V2H5.104a.25.25 0 0 0-.177.427l2.896 2.896a.25.25 0 0 0 .354 0l2.896-2.896A.25.25 0 0 0 10.896 2ZM8.75 15.25a.75.75 0 0 1-1.5 0V14H5.104a.25.25 0 0 1-.177-.427l2.896-2.896a.25.25 0 0 1 .354 0l2.896 2.896a.25.25 0 0 1-.177.427H8.75v1.25Zm-6.5-6.5a.75.75 0 0 0 0-1.5h-.5a.75.75 0 0 0 0 1.5h.5ZM6 8a.75.75 0 0 1-.75.75h-.5a.75.75 0 0 1 0-1.5h.5A.75.75 0 0 1 6 8Zm2.25.75a.75.75 0 0 0 0-1.5h-.5a.75.75 0 0 0 0 1.5h.5ZM12 8a.75.75 0 0 1-.75.75h-.5a.75.75 0 0 1 0-1.5h.5A.75.75 0 0 1 12 8Zm2.25.75a.75.75 0 0 0 0-1.5h-.5a.75.75 0 0 0 0 1.5h.5Z"></path>\n' +
                 '</svg>', tag: 'center'},
@@ -2465,7 +3898,10 @@ function makeWysiwyg(id) {
         {label: '⌘', mode: 'source'}
     ];
 
+    // Скрытая пустая кнопка первой в панели: в некоторых мобильных браузерах первая кнопка
+    // получает фокус при открытии панели, из-за чего срабатывало форматирование.
     let b = document.createElement('button');
+    b.type = 'button'; // внутри <form> кнопка без type была бы submit-кнопкой по умолчанию
     b.innerHTML = '?';
     b.classList.add('hidden');
     toolbar.appendChild(b);
@@ -2478,6 +3914,8 @@ function makeWysiwyg(id) {
         const b = document.createElement('button');
         b.type = 'button';
         b.innerHTML = btn.label;
+        if (btn.title) b.title = btn.title;
+        if (btn.mode === 'source') b.title = 'Исходный код (BB-разметка)';
         Object.assign(b.dataset, btn);
         toolbar.appendChild(b);
     });
@@ -2492,12 +3930,17 @@ function makeWysiwyg(id) {
     textarea.parentNode.replaceChild(wrapper, textarea);
     wrapper.append(toolbar, editable, textarea);
     textarea.classList.add('hidden');
+    // В режиме исходника поле растёт по тексту (прокручивается страница, панели остаются липкими)
+    textarea._autoGrowHandler = () => autoGrowTextarea(textarea);
+    textarea.addEventListener('input', textarea._autoGrowHandler);
 
     let sourceMode = false;
 
     // ========================
     // === обработка кнопок ===
     // ========================
+    // preventDefault на mousedown не даёт панели забрать фокус у редактируемой области:
+    // иначе выделение сбрасывается ещё до того, как отработает нажатие кнопки.
     toolbar.addEventListener('mousedown', e => e.preventDefault());
     toolbar.addEventListener('click', e => {
         const btn = e.target.closest('button');
@@ -2514,7 +3957,10 @@ function makeWysiwyg(id) {
                 editable.classList.add('hidden');
                 textarea.classList.remove('hidden');
                 btn.textContent = '✨';
-                textarea.focus();
+                btn.classList.add('is-active');
+                btn.title = 'Визуальный режим';
+                autoGrowTextarea(textarea);
+                textarea.focus({preventScroll: true});
             } else {
                 // === обратно в визуальный ===
                 const bbText = textarea.value.replace(/\r\n?/g, '\n');
@@ -2522,7 +3968,9 @@ function makeWysiwyg(id) {
                 textarea.classList.add('hidden');
                 editable.classList.remove('hidden');
                 btn.textContent = '⌘';
-                editable.focus();
+                btn.classList.remove('is-active');
+                btn.title = 'Исходный код (BB-разметка)';
+                editable.focus({preventScroll: true});
             }
 
             return;
@@ -2554,6 +4002,10 @@ function makeWysiwyg(id) {
         }
     });
 
+    /**
+     * Вставляет ссылку: адрес запрашивается через prompt(), текстом становится выделение.
+     * @returns {void}
+     */
     function insertLink() {
         const sel = window.getSelection();
         if (!sel.rangeCount) return;
@@ -2577,6 +4029,12 @@ function makeWysiwyg(id) {
         sel.addRange(range);
     }
 
+    /**
+     * Вставляет список. Работает в обоих режимах: в исходном коде — как BB-теги,
+     * в визуальном — как элементы <ol>/<ul>.
+     * @param {'ol'|'ul'} type
+     * @returns {void}
+     */
     function insertListBlock(type) {
         const sel = window.getSelection();
 
@@ -2621,6 +4079,11 @@ function makeWysiwyg(id) {
     }
 
 
+    /**
+     * Вставляет блок цитаты. Текст кладётся через textContent, поэтому разметка внутри
+     * цитаты не интерпретируется — это и требуется от [quote].
+     * @returns {void}
+     */
     function insertQuote() {
         const sel = window.getSelection();
         if (!sel.rangeCount) return;
@@ -2640,6 +4103,13 @@ function makeWysiwyg(id) {
         sel.addRange(range);
     }
 
+    /**
+     * Вставляет одиночный тег без содержимого (сейчас — только [hr]).
+     * В визуальном режиме сразу за <hr> убирается автоматически добавляемый браузером <br>,
+     * иначе при каждой вставке накапливаются лишние пустые строки.
+     * @param {string} tag
+     * @returns {void}
+     */
     function insertSingle(tag) {
         if (sourceMode) {
             // plain text mode
@@ -2668,6 +4138,18 @@ function makeWysiwyg(id) {
         }
     }
 
+    /**
+     * Включает или выключает форматирование для выделенного текста.
+     *
+     * Два разных пути: при наличии выделения элемент оборачивается (или разворачивается)
+     * вручную — так поведение предсказуемо и не появляется лишних <span> со стилями.
+     * Если выделения нет, используется устаревший document.execCommand: он умеет
+     * «включить режим» для последующего ввода, чего вручную не сделать.
+     * Стандартной замены execCommand на сегодня нет, во всех браузерах он ещё работает.
+     *
+     * @param {string} tag Имя HTML-тега: b, i, u, s, small.
+     * @returns {void}
+     */
     function toggleTag(tag) {
         const sel = window.getSelection();
         if (!sel.rangeCount) return;
@@ -2690,6 +4172,25 @@ function makeWysiwyg(id) {
             return;
         }
 
+        // === [small]: у execCommand нет такой команды, поэтому без выделения вставляем
+        // заготовку «маленький текст» и выделяем её — ввод с клавиатуры заменит заготовку,
+        // оставаясь внутри <small>. Если курсор уже внутри <small> — снимаем форматирование.
+        if (tag === 'small') {
+            const ancestor = getAncestorWithTag(sel.focusNode, tag);
+            if (ancestor) {
+                unwrap(ancestor);
+                return;
+            }
+            const el = document.createElement('small');
+            el.textContent = 'маленький текст';
+            range.insertNode(el);
+            sel.removeAllRanges();
+            const r = document.createRange();
+            r.selectNodeContents(el);
+            sel.addRange(r);
+            return;
+        }
+
         // === если выделения нет — используем execCommand ===
         // execCommand устарел, но все еще работает с contentEditable
         editable.focus();
@@ -2700,6 +4201,12 @@ function makeWysiwyg(id) {
     }
 
 
+    /**
+     * Ищет ближайшего предка с указанным тегом, не выходя за пределы редактируемой области.
+     * @param {Node} node Узел, от которого идёт подъём.
+     * @param {string} tag Имя тега в нижнем регистре.
+     * @returns {Element|null}
+     */
     function getAncestorWithTag(node, tag) {
         while (node && node !== editable) {
             if (node.nodeType === 1 && node.tagName.toLowerCase() === tag) return node;
@@ -2708,6 +4215,11 @@ function makeWysiwyg(id) {
         return null;
     }
 
+    /**
+     * Убирает элемент, оставляя его содержимое на месте (снятие форматирования).
+     * @param {Element} node
+     * @returns {void}
+     */
     function unwrap(node) {
         const parent = node.parentNode;
         while (node.firstChild) parent.insertBefore(node.firstChild, node);
@@ -2717,6 +4229,13 @@ function makeWysiwyg(id) {
     // ===========================
     // === вставка BB в plain ====
     // ===========================
+    /**
+     * Вставка BB-тега в режиме исходного кода: оборачивает выделение либо ставит пустую
+     * пару тегов и помещает курсор между ними.
+     * @param {string} tag Имя тега.
+     * @param {string} [insert] Готовый текст для вставки вместо парного тега.
+     * @returns {void}
+     */
     function insertTagToTextarea(tag, insert) {
         const start = textarea.selectionStart;
         const end = textarea.selectionEnd;
@@ -2725,30 +4244,28 @@ function makeWysiwyg(id) {
         let rep = '';
 
         if (tag) {
-            if (tag) {
-                if (tag === 'olblock') {
-                    rep =
-                        `[ol]\n` +
-                        `[li][/li]\n` +
-                        `[li][/li]\n` +
-                        `[li][/li]\n` +
-                        `[/ol]\n`;
-                } else if (tag === 'ulblock') {
-                    rep =
-                        `[ul]\n` +
-                        `[li][/li]\n` +
-                        `[li][/li]\n` +
-                        `[li][/li]\n` +
-                        `[/ul]\n`;
-                } else if (tag === 'url') {
-                    const url = prompt('Введите ссылку:');
-                    if (!url) return;
-                    rep = `[url=${url}]${sel}[/url]`;
-                } else if (tag === 'hr') {
-                    rep = `[hr]\n`;
-                } else {
-                    rep = `[${tag}]${sel}[/${tag}]`;
-                }
+            if (tag === 'olblock') {
+                rep =
+                    `[ol]\n` +
+                    `[li][/li]\n` +
+                    `[li][/li]\n` +
+                    `[li][/li]\n` +
+                    `[/ol]\n`;
+            } else if (tag === 'ulblock') {
+                rep =
+                    `[ul]\n` +
+                    `[li][/li]\n` +
+                    `[li][/li]\n` +
+                    `[li][/li]\n` +
+                    `[/ul]\n`;
+            } else if (tag === 'url') {
+                const url = prompt('Введите ссылку:');
+                if (!url) return;
+                rep = `[url=${url}]${sel}[/url]`;
+            } else if (tag === 'hr') {
+                rep = `[hr]\n`;
+            } else {
+                rep = `[${tag}]${sel}[/${tag}]`;
             }
         } else if (insert) {
             if (insert.includes('][') && sel) {
@@ -2765,6 +4282,11 @@ function makeWysiwyg(id) {
     // =======================
     // === вставка простого текста ===
     // =======================
+    /**
+     * Вставляет произвольный текст в позицию курсора.
+     * @param {string} text
+     * @returns {void}
+     */
     function insertPlain(text) {
         const range = window.getSelection().getRangeAt(0);
         range.deleteContents();
@@ -2775,12 +4297,50 @@ function makeWysiwyg(id) {
     // =======================
     // === поведение фокуса ===
     // =======================
+    // Вставка из буфера обмена. Без перехвата браузер вставил бы «сырой» HTML
+    // (<span style="...">, <font>, <meta> и т.п.), который при сохранении превращался бы
+    // в мусорные теги. Прогоняем HTML через те же конвертеры: остаётся только то
+    // форматирование, которое умеет разметка заметки. Обычный текст браузер вставляет сам.
+    editable.addEventListener('paste', e => {
+        const html = e.clipboardData && e.clipboardData.getData('text/html');
+        if (!html) return;
+        e.preventDefault();
+        const clean = bbToHtml(htmlToBb(html));
+        const sel = window.getSelection();
+        if (!sel.rangeCount) return;
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        const frag = range.createContextualFragment(clean);
+        const last = frag.lastChild;
+        range.insertNode(frag);
+        if (last) { // курсор — после вставленного
+            range.setStartAfter(last);
+            range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(range);
+        }
+    });
+
     editable.addEventListener('mouseup', e => {
         e.stopPropagation();
         editable.focus({ preventScroll: true });
     });
 
     // конвертеры BB↔HTML
+    /**
+     * Разметка -> HTML для визуальной области редактора.
+     *
+     * Отличается от {@link bbcodeToHtml}: здесь результат должен быть РЕДАКТИРУЕМЫМ и
+     * обратимым, поэтому не делается автолинковка и не добавляются служебные классы.
+     * Экранирование &, <, > выполняется до подстановки тегов — по той же причине, что и там.
+     *
+     * Порядок замен важен: переводы строк вокруг блочных тегов (списки, заголовки)
+     * съедаются намеренно, иначе при каждом переключении режимов текст «распухал» бы
+     * лишними пустыми строками. Основная масса исправленных багов редактора — про это.
+     *
+     * @param {string} bb Текст в разметке.
+     * @returns {string} HTML.
+     */
     function bbToHtml(bb) {
         if(debugIsOn) console.debug('bbToHtml IN: '+bb);
         // noinspection HtmlUnknownTarget
@@ -2790,6 +4350,7 @@ function makeWysiwyg(id) {
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
             .replace(/\[url=(.*?)](.*?)\[\/url]/gi, '<a href="$1" target="_blank">$2</a>')
             .replace(/\[link=(.*?)](.*?)\[\/link]/gi, '<a href="$1" target="_blank">$2</a>')
             .replace(/\[justify](.*?)\[\/justify]/gis, '<div class="align-justify">$1</div>')
@@ -2805,6 +4366,7 @@ function makeWysiwyg(id) {
             .replace(/\[i]/gi, '<i>').replace(/\[\/i]/gi, '</i>')
             .replace(/\[u]/gi, '<u>').replace(/\[\/u]/gi, '</u>')
             .replace(/\[s]/gi, '<s>').replace(/\[\/s]/gi, '</s>')
+            .replace(/\[small]/gi, '<small>').replace(/\[\/small]/gi, '</small>')
             .replace(/\s*\[hr]\s*\n?/gi, '<hr>')
             .replace(/\n/g, '<br>')
             .replace(/(<br\s*\/?>\s*)+$/gi, ''); // убрать все <br> в конце текста
@@ -2814,6 +4376,18 @@ function makeWysiwyg(id) {
     }
 
 
+    /**
+     * HTML -> разметка, обратное преобразование при выходе из визуального режима
+     * и при отправке формы.
+     *
+     * Основная сложность — <div>, которые браузеры сами создают в contentEditable при
+     * нажатии Enter: первый <div> в тексте превращается в перевод строки, остальные
+     * открывающие теги удаляются, а закрывающие дают перевод строки. Оставшиеся
+     * неизвестные теги вырезаются, HTML-сущности возвращаются в обычные символы.
+     *
+     * @param {string} html Содержимое редактируемой области.
+     * @returns {string} Текст в разметке.
+     */
     function htmlToBb(html) {
         if(debugIsOn) console.debug('htmlToBb IN: '+html);
         let out = html
@@ -2835,17 +4409,21 @@ function makeWysiwyg(id) {
             .replace(/<ol[^>]*>/gi, '\n[ol]\n').replace(/<\/ol>/gi, '[/ol]\n\n') // особое форматирование! Лишние \n потом чистятся при сохранении в postProcess!
             .replace(/<ul[^>]*>/gi, '\n[ul]\n').replace(/<\/ul>/gi, '[/ul]\n\n') // особое форматирование! Лишние \n потом чистятся при сохранении в postProcess!
             .replace(/<li[^>]*>/gi, '   [li]').replace(/<\/li>/gi, '[/li]\n')
-            .replace(/<b[^>]*>/gi, '[b]').replace(/<\/b>/gi, '[/b]')
+            // Имя тега обязано заканчиваться пробелом или ">": иначе "<b" ловил бы <blockquote>,
+            // "<i" — <img>/<input>, "<s" — <span style="..."> (мусор при вставке из буфера)
+            .replace(/<b(?=[\s>])[^>]*>/gi, '[b]').replace(/<\/b>/gi, '[/b]')
             .replace(/<strong[^>]*>/gi, '[b]').replace(/<\/strong>/gi, '[/b]')
             .replace(/<h3[^>]*>/gi, '[h3]').replace(/<\/h3>/gi, '[/h3]\n')
             .replace(/<h4[^>]*>/gi, '[h4]').replace(/<\/h4>/gi, '[/h4]\n')
-            .replace(/<i[^>]*>/gi, '[i]').replace(/<\/i>/gi, '[/i]')
+            .replace(/<i(?=[\s>])[^>]*>/gi, '[i]').replace(/<\/i>/gi, '[/i]')
             .replace(/<em[^>]*>/gi, '[i]').replace(/<\/em>/gi, '[/i]')
-            .replace(/<u[^>]*>/gi, '[u]').replace(/<\/u>/gi, '[/u]')
-            .replace(/<s[^>]*>/gi, '[s]').replace(/<\/s>/gi, '[/s]')
+            .replace(/<u(?=[\s>])[^>]*>/gi, '[u]').replace(/<\/u>/gi, '[/u]')
+            .replace(/<s(?=[\s>])[^>]*>/gi, '[s]').replace(/<\/s>/gi, '[/s]')
+            .replace(/<small(?=[\s>])[^>]*>/gi, '[small]').replace(/<\/small>/gi, '[/small]')
+            .replace(/<(?:strike|del)(?=[\s>])[^>]*>/gi, '[s]').replace(/<\/(?:strike|del)>/gi, '[/s]')
             .replace(/<a href="(.*?)".*?>(.*?)<\/a>/gi, '[url=$1]$2[/url]')
             .replace(/<pre>(.*?)<\/pre>/gis, '[quote]$1[/quote]')
-            .replace(/<code>(.*?)<\/code>/gis, '[code]$1[/code]')
+            .replace(/<code[^>]*>(.*?)<\/code>/gis, '[code]$1[/code]')
             .replace(/<hr[^>]*>/gi, '\n[hr]\n')
             .replace(/\n+$/, '') // убрать переносы строки в конце текста
             .replace(/<\/?[^>]+>/g, ''); // убрать остаточные теги
@@ -2853,14 +4431,21 @@ function makeWysiwyg(id) {
         out = out
             .replace(/^\n/, '') // убрать первый перенос строки в самом начале текста
             .replace(/&nbsp;/gi, ' ')
-            .replace(/&amp;/gi, '&')
+            .replace(/&quot;/gi, '"')
             .replace(/&lt;/gi, '<')
-            .replace(/&gt;/gi, '>');
+            .replace(/&gt;/gi, '>')
+            .replace(/&amp;/gi, '&'); // &amp; — последним, иначе "&amp;lt;" развернётся дважды
 
         if(debugIsOn) console.debug('htmlToBb OUT: '+out);
         return out;
     }
 
+    /**
+     * Финальная нормализация разметки перед сохранением: приводит переводы строк вокруг
+     * блочных тегов к единому виду, чтобы текст не «рос» при многократном редактировании.
+     * @param {string} bb
+     * @returns {string}
+     */
     function postProcess(bb) {
         if(debugIsOn) console.debug('postProcess IN: '+bb);
         let res = bb
@@ -2892,6 +4477,13 @@ function makeWysiwyg(id) {
     }
 }
 
+/**
+ * Возвращает <textarea> в исходное состояние и снимает всё, что добавил {@link makeWysiwyg}.
+ * Снятие обработчика submit обязательно: он замыкает на конкретный экземпляр редактора,
+ * и без удаления при повторной инициализации текст обрабатывался бы несколько раз.
+ * @param {string} id id элемента <textarea>.
+ * @returns {void}
+ */
 function destroyWysiwyg(id) {
     //alert('debug: destroyWysiwyg ' + id);
     const textarea = document.getElementById(id);
@@ -2905,6 +4497,12 @@ function destroyWysiwyg(id) {
         delete textarea._wysiwygSubmitHandler;
     }
 
+    if (textarea._autoGrowHandler) {
+        textarea.removeEventListener('input', textarea._autoGrowHandler);
+        delete textarea._autoGrowHandler;
+    }
+    textarea.style.removeProperty('height');
+
     const wrapper = textarea.closest('.wysiwyg-wrapper');
     if (wrapper) wrapper.parentNode.replaceChild(textarea, wrapper);
 
@@ -2912,6 +4510,34 @@ function destroyWysiwyg(id) {
     delete textarea.dataset.wysiwygInit;
 }
 
+/**
+ * Подгоняет высоту textarea под содержимое (не меньше min-height из CSS).
+ * Временный сброс высоты в 'auto' укоротил бы страницу, и браузер сбросил бы прокрутку вверх,
+ * поэтому на время замера обёртка удерживает прежнюю высоту. Возвращать прокрутку через
+ * window.scrollTo() нельзя: из-за scroll-behavior: smooth она анимируется и текст «дёргается».
+ * @param {HTMLTextAreaElement} textarea
+ * @returns {void}
+ */
+function autoGrowTextarea(textarea) {
+    if (!textarea || textarea.classList.contains('hidden')) return;
+    const wrapper = textarea.parentElement;
+    wrapper.style.minHeight = wrapper.offsetHeight + 'px';
+    textarea.style.height = 'auto';
+    textarea.style.height = (textarea.scrollHeight + 2) + 'px';
+    wrapper.style.minHeight = '';
+}
+
+/**
+ * Показывает пользователю сообщение об ошибке API.
+ *
+ * Технические коды ошибок сервера переводятся в понятные объяснения; для нескольких
+ * случаев добавляется подсказка о причине (расхождение системного времени, слишком
+ * большой запрос, превышение лимита запросов).
+ *
+ * @param {string} prefix Контекст, в котором произошла ошибка (обычно имя операции).
+ * @param {Object|undefined} data Ответ сервера либо объект ошибки от {@link sendRequest}.
+ * @returns {void}
+ */
 function showError(prefix, data) {
     let error_message = prefix + ': Unknown error';
     if (data && typeof data === 'object' && data.error) {
@@ -2953,6 +4579,12 @@ function showError(prefix, data) {
     alert(error_message);
 }
 
+/**
+ * Подключает «глазки» показа пароля ко всем элементам с data-toggle.
+ * Поле открывается только пока кнопка нажата (mousedown/touchstart -> mouseup/touchend),
+ * чтобы фраза не осталась на экране случайно.
+ * @returns {void}
+ */
 function initPasswordToggles() {
     // Находим ВСЕ элементы, которые являются кнопками "показать пароль"
     const toggles = document.querySelectorAll('[data-toggle]');
@@ -2980,6 +4612,20 @@ function initPasswordToggles() {
     });
 }
 
+/**
+ * Регистрирует новый аккаунт на сервере.
+ *
+ * Единственная операция API без проверки подписи — проверять нечем, сервер ещё не знает
+ * ключа пользователя и получает его именно этим запросом. Логин и ключ рассчитаны
+ * клиентом из парольной фразы, поэтому «занять» чужой аккаунт можно только зная фразу.
+ *
+ * @param {string} apiUrl URL сервера.
+ * @param {string} login Логин, выведенный из фразы.
+ * @param {string} secretKey Ключ подписи, выведенный из фразы.
+ * @param {{noConfirm?: boolean}} [options] noConfirm — не спрашивать подтверждение
+ *        (используется при смене парольной фразы, где регистрация — служебный шаг).
+ * @returns {Promise<boolean>} true — аккаунт создан.
+ */
 async function doSignup(apiUrl, login, secretKey, options = {}) {
     if (options.noConfirm || confirm('Такой пользователь не зарегистрирован на сервере\n\nХотите создать новый аккаунт с указанным ключом?')) {
         /**
@@ -3016,6 +4662,14 @@ async function doSignup(apiUrl, login, secretKey, options = {}) {
     }
 }
 
+/**
+ * Распаковывает GZIP-архив бекапа в текст.
+ * Основной путь — встроенный DecompressionStream; для старых браузеров предусмотрен
+ * собственный распаковщик {@link ungzipFallback}.
+ * @param {ArrayBuffer|Uint8Array} arrayBuffer Содержимое архива.
+ * @returns {Promise<string>} Распакованный текст (UTF-8).
+ * @throws {Error} Если данные не являются корректным GZIP.
+ */
 async function ungzip(arrayBuffer) {
     // 1) Если браузер поддерживает DecompressionStream
     if ('DecompressionStream' in window) {
@@ -3036,6 +4690,18 @@ async function ungzip(arrayBuffer) {
 // Fallback для браузеров без DecompressionStream
 // (минимальная реализация inflate + gzip header parser)
 // ---------------------------
+/**
+ * Запасная распаковка GZIP для браузеров без DecompressionStream.
+ * Разбирает заголовок gzip (включая необязательные поля FEXTRA/FNAME/FCOMMENT/FHCRC),
+ * отбрасывает 8 байт хвоста (CRC32 и размер) и передаёт тело в {@link tinyInflate}.
+ * Контрольная сумма НЕ проверяется — целостность бекапа подтверждается HMAC-подписью
+ * сервера и попыткой расшифровать записи.
+ * Ветка используется редко и почти не покрыта проверками: при жалобах на бекап
+ * со старых устройств смотреть в первую очередь сюда.
+ * @param {ArrayBuffer|Uint8Array} arrayBuffer
+ * @returns {string}
+ * @throws {Error} Если сигнатура GZIP не совпала.
+ */
 function ungzipFallback(arrayBuffer) {
     const bytes = new Uint8Array(arrayBuffer);
 
@@ -3078,31 +4744,66 @@ function ungzipFallback(arrayBuffer) {
 // ---------------------------
 // Минимальный inflate-декодер (raw DEFLATE)
 // ---------------------------
+/**
+ * Минимальная реализация алгоритма DEFLATE (RFC 1951) — распаковка «сырого» потока.
+ * Поддерживает все три типа блоков: без сжатия, с фиксированными и с динамическими
+ * кодами Хаффмана. Используется только как запасной вариант в {@link ungzipFallback}.
+ * @param {Uint8Array} input Сжатые данные без заголовка gzip.
+ * @returns {Uint8Array|number[]} Распакованные байты.
+ * @throws {Error} При некорректных данных.
+ */
 function tinyInflate(input) {
     // Компактная JS-реализация inflate.
     // Работает со всеми DEFLATE потоками.
+
+    /**
+     * Прерывает распаковку с диагностическим сообщением.
+     * @param {string} e
+     * @throws {Error}
+     */
     function error(e) {
         throw new Error(e);
     }
 
+    /** Позиция чтения В БИТАХ (не в байтах) и накопитель распакованных байтов. */
     let ip = 0, out = [];
 
+    /**
+     * Читает один бит потока. DEFLATE упаковывает биты внутри байта от младшего
+     * к старшему, поэтому индекс байта — это ip >> 3, а номер бита — ip & 7.
+     * @returns {number} 0 или 1.
+     */
     function readBit() {
         let r = (input[ip >> 3] >> (ip & 7)) & 1;
         ip++;
         return r;
     }
 
+    /**
+     * Читает n бит как целое число (младший бит первым).
+     * @param {number} n
+     * @returns {number}
+     */
     function readBits(n) {
         let r = 0;
         for (let i = 0; i < n; i++) r |= readBit() << i;
         return r;
     }
 
+    /**
+     * Декодирует один символ по канонической таблице Хаффмана.
+     * Биты кода читаются по одному, пока значение не попадёт в диапазон кодов текущей
+     * длины; коды в DEFLATE читаются старшим битом вперёд, отсюда сдвиги.
+     * @param {{count: number[], symbol: number[]}} tbl Таблица от {@link buildHuff}.
+     * @returns {number} Код символа.
+     */
     function readCode(tbl) {
         let code = 0, first = 0, idx = 0;
         for (let len = 1; len <= 15; len++) {
-            code |= readBit() << (len - 1);
+            // Код Хаффмана читается старшим битом вперёд: очередной бит кладётся в младший
+            // разряд, а накопленное значение сдвигается влево в конце итерации (ниже).
+            // Прежний вариант «<< (len - 1)» вместе с этим сдвигом ставил все биты в один разряд.
+            code |= readBit();
             let count = tbl.count[len];
             if (code - first < count)
                 return tbl.symbol[idx + (code - first)];
@@ -3113,21 +4814,37 @@ function tinyInflate(input) {
         error("Invalid Huffman code");
     }
 
+    /**
+     * Строит каноническую таблицу Хаффмана по длинам кодов символов.
+     * @param {number[]} lengths Длина кода для каждого символа (0 — символ не используется).
+     * @returns {{count: number[], symbol: number[]}} Количество кодов каждой длины
+     *          и символы, упорядоченные по возрастанию кода.
+     */
     function buildHuff(lengths) {
         let count = new Array(16).fill(0);
         for (let len of lengths) count[len]++;
+        count[0] = 0; // символы с длиной 0 кода не имеют
 
-        let next = new Array(16).fill(0);
-        for (let i = 1; i < 16; i++) next[i] = (next[i - 1] + count[i - 1]) << 1;
+        // offs[len] — позиция первого символа с кодом длины len в массиве symbol.
+        // Именно смещения (накопленные счётчики), а не значения канонических кодов:
+        // readCode() ищет символ как symbol[сумма count[1..len-1] + (code - first)].
+        let offs = new Array(16).fill(0);
+        for (let i = 1; i < 15; i++) offs[i + 1] = offs[i] + count[i];
 
         let symbol = new Array(lengths.length);
         for (let i = 0; i < lengths.length; i++) {
             let len = lengths[i];
-            if (len) symbol[next[len]++] = i;
+            if (len) symbol[offs[len]++] = i;
         }
         return {count, symbol};
     }
 
+    /**
+     * Распаковывает один блок DEFLATE. Поддерживаются все три типа: 0 — без сжатия,
+     * 1 — фиксированные таблицы Хаффмана, 2 — динамические таблицы, передаваемые
+     * в самом потоке.
+     * @returns {number} Флаг BFINAL: 1, если блок последний.
+     */
     function inflateBlock() {
         let type = readBits(2);
 
@@ -3198,7 +4915,8 @@ function tinyInflate(input) {
 
     // fixed trees
     const LENGTH_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-    const LENGTH_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 0];
+    // Дополнительные биты кодов длины 257..285 по RFC 1951: по четыре кода на каждое значение 1..5
+    const LENGTH_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
     const DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
     const DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
@@ -3227,17 +4945,29 @@ function rand(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
+/**
+ * Кодирует UTF-8 строку в Base64.
+ * Штатный btoa() работает только с однобайтовыми символами и падает на кириллице,
+ * поэтому строка предварительно переводится в байты через TextEncoder.
+ * @param {string} str
+ * @returns {string}
+ */
 function base64encode(str) {
-    const bytes = new TextEncoder().encode(str);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i++) {
-        binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary);
+    return uint8ToBase64(new TextEncoder().encode(str));
 }
 
 /**
- * Проверка даты последнего бэкапа
+ * Ненавязчивое напоминание о резервной копии, выполняется при входе.
+ *
+ * Восстановить данные без бекапа невозможно в принципе: сервер хранит только шифротекст,
+ * а ключ есть лишь у пользователя. Поэтому напоминание показывается, если с момента
+ * последнего предупреждения прошло больше порога И данные с прошлого бекапа менялись.
+ *
+ * Все отметки хранятся в localStorage с суффиксом из последних трёх символов логина —
+ * так разделяются несколько аккаунтов на одном устройстве, при этом сам логин в ключах
+ * хранилища не раскрывается.
+ *
+ * @returns {Promise<void>}
  */
 async function checkBackupDate() {
     // Проверка при входе: нужно ли предупреждать о бэкапе
@@ -3271,7 +5001,7 @@ async function checkBackupDate() {
         if (confirm(message)) {
             // Инициируем создание бекапа
             switchTo(['loginArea', 'settingsArea', 'actionsArea']);
-            await document.getElementById('backupBtn').click();
+            document.getElementById('backupBtn').click();
         } else {
             // Пользователь отказался от бекапа, просто фиксируем дату предупреждение
             localStorageSet('lastWarningDate_' + suffix, now.toISOString());
@@ -3279,6 +5009,22 @@ async function checkBackupDate() {
     }
 }
 
+/**
+ * Оценивает сложность парольной фразы и рисует индикатор.
+ *
+ * Оценка нужна не для красоты: соль PBKDF2 детерминирована (см. {@link genKeys}), поэтому
+ * стойкость всей схемы упирается в качество фразы. Результат сохраняется в
+ * {@link scorePassphrase}, и при значении ниже 80% {@link doLogin} откажет во входе,
+ * пока пользователь сознательно не отключит проверку в настройках.
+ *
+ * Составляющие оценки: длина (до 65%, но она НЕ учитывается, если в фразе меньше шести
+ * различных символов — это отсекает «ааааааааааааааа»), наличие разных регистров, цифр,
+ * спецсимволов и бонус за выполнение всех условий сразу.
+ *
+ * @param {string} inputId id поля ввода фразы.
+ * @param {string} progressId id элемента индикатора.
+ * @returns {void}
+ */
 function evaluatePassphrase(inputId, progressId) {
     const passphraseInput = document.getElementById(inputId);
     const progressBar = document.getElementById(progressId);
@@ -3343,9 +5089,7 @@ function evaluatePassphrase(inputId, progressId) {
 
     // Обновление прогресс-бара
     progressBar.style.width = score + '%';
-    if (typeof scorePassphrase !== 'undefined') {
-        scorePassphrase = score;
-    }
+    scorePassphrase = score;
 
     let color;
     if (score < 30) color = '#ff4444';
@@ -3357,6 +5101,16 @@ function evaluatePassphrase(inputId, progressId) {
     progressBar.style.background = color;
 }
 
+// --- Обёртки над хранилищами браузера ---
+// Обращаться к localStorage/sessionStorage напрямую нельзя: в приватном режиме, при
+// запрете сторонних данных и при переполнении квоты они бросают исключения, которые
+// иначе обрушили бы вход. Обёртки гасят ошибки и возвращают false, а вызывающий код
+// продолжает работать без сохранения настроек.
+
+/**
+ * @param {string} keyName
+ * @returns {string|null|false} false — хранилище недоступно.
+ */
 function localStorageGet(keyName) {
     try {
         return localStorage.getItem(keyName);
@@ -3365,6 +5119,10 @@ function localStorageGet(keyName) {
     }
 }
 
+/**
+ * @param {string} keyName
+ * @returns {string|null|false} false — хранилище недоступно.
+ */
 function sessionStorageGet(keyName) {
     try {
         return sessionStorage.getItem(keyName);
@@ -3373,6 +5131,11 @@ function sessionStorageGet(keyName) {
     }
 }
 
+/**
+ * @param {string} keyName
+ * @param {string} value
+ * @returns {boolean} false — записать не удалось.
+ */
 function localStorageSet(keyName,value) {
     try {
         localStorage.setItem(keyName, value);
@@ -3382,6 +5145,11 @@ function localStorageSet(keyName,value) {
     }
 }
 
+/**
+ * @param {string} keyName
+ * @param {string} value
+ * @returns {boolean} false — записать не удалось.
+ */
 function sessionStorageSet(keyName,value) {
     try {
         sessionStorage.setItem(keyName, value);
@@ -3391,6 +5159,10 @@ function sessionStorageSet(keyName,value) {
     }
 }
 
+/**
+ * @param {string} keyName
+ * @returns {void|false}
+ */
 function localStorageRemove(keyName) {
     try {
         return localStorage.removeItem(keyName);
@@ -3399,6 +5171,10 @@ function localStorageRemove(keyName) {
     }
 }
 
+/**
+ * @param {string} keyName
+ * @returns {void|false}
+ */
 function sessionStorageRemove(keyName) {
     try {
         return sessionStorage.removeItem(keyName);
@@ -3407,9 +5183,21 @@ function sessionStorageRemove(keyName) {
     }
 }
 
+/**
+ * Буфер -> Base64. Применяется только к коротким значениям (идентификатор ключа
+ * биометрии, соль); для длинных данных используйте {@link uint8ToBase64}, иначе
+ * spread-оператор переполнит стек аргументов.
+ * @param {ArrayBuffer|Uint8Array} buffer
+ * @returns {string}
+ */
 function arrayBufferToBase64(buffer) {
     return btoa(String.fromCharCode(...new Uint8Array(buffer)));
 }
+/**
+ * Base64 -> ArrayBuffer.
+ * @param {string} b64
+ * @returns {ArrayBuffer}
+ */
 function base64ToArrayBuffer(b64) {
     const binary = atob(b64);
     const bytes = new Uint8Array(binary.length);
@@ -3417,19 +5205,41 @@ function base64ToArrayBuffer(b64) {
     return bytes.buffer;
 }
 
-// === 1. Регистрация учётной записи (один раз) ===
+// =============================================================================================
+// ==== БИОМЕТРИЯ (WebAuthn) для настройки «Сохранить секретную фразу» ==========================
+// =============================================================================================
+// Идея: аутентификатор устройства (Windows Hello, Touch/Face ID, датчик отпечатка) умеет по
+// расширению PRF выдавать 32 стабильных байта, привязанных к паре «ключ + соль». Эти байты
+// используются как ключ AES для шифрования парольной фразы в localStorage. Сам ключ нигде
+// не хранится и выводится заново при каждом подтверждении личности, поэтому значение
+// encData бесполезно и на другом устройстве, и без биометрии.
+// Требуется HTTPS; rp.id привязан к домену, поэтому при переключении на другой сервер
+// сохранённая фраза не переносится.
+
+/**
+ * Разовое создание passkey для устройства.
+ * Сохраняет в localStorage идентификатор ключа (credId) и случайную соль (salt) —
+ * оба значения не секретны и без подтверждения биометрии ничего не дают.
+ * Запрашивается несколько алгоритмов подписи ради совместимости и расширение prf.
+ * Если браузер явно сообщает, что PRF недоступен, регистрация считается неудачной:
+ * без PRF стабильный ключ получить нельзя.
+ * Раньше дополнительно запрашивалось hmacCreateSecret, а ключом служила подпись assertion.
+ * Подпись каждый раз разная (challenge случайный), поэтому сохранённую фразу потом нельзя
+ * было расшифровать. Этот запасной путь удалён.
+ * @returns {Promise<string|false>} credId в Base64 либо false при отказе или ошибке.
+ */
 async function registerCredential() {
-    const salt = await crypto.getRandomValues(new Uint8Array(8));
+    const salt = crypto.getRandomValues(new Uint8Array(8));
     const randId = arrayBufferToBase64(salt).slice(0,3);
 
     let cred;
     try {
         cred = await navigator.credentials.create({
             publicKey: {
-                challenge: await crypto.getRandomValues(new Uint8Array(32)),
+                challenge: crypto.getRandomValues(new Uint8Array(32)),
                 rp: {name: 'SMemo Service', id: location.hostname},
                 user: {
-                    id: await crypto.getRandomValues(new Uint8Array(16)),
+                    id: crypto.getRandomValues(new Uint8Array(16)),
                     name: "SMemo User " + randId,
                     displayName: "SMemo user"
                 },
@@ -3444,34 +5254,53 @@ async function registerCredential() {
                     residentKey: "required"
                 },
                 extensions: {
-                    prf: {eval: {first: salt}},
-                    hmacCreateSecret: true
+                    prf: {eval: {first: salt}}
                 }
             }
         });
     } catch (err) {
-    console.warn("registerCredential():", err.name, err.message);
+        console.warn("registerCredential():", err.name, err.message);
 
-    switch (err.name) {
-        case "NotAllowedError":
-            alert("Вы отменили создание passkey");
-            break;
-        case "InvalidStateError":
-            alert("У вас уже есть passkey для этого сайта. Попробуйте войти.");
-            break;
-        case "NotSupportedError":
-            alert("Ваше устройство или браузер не поддерживает passkey");
-            break;
-        default:
-            alert("Ошибка создания passkey: " + err.message);
+        switch (err.name) {
+            case "NotAllowedError":
+                alert("Вы отменили создание passkey");
+                break;
+            case "InvalidStateError":
+                alert("У вас уже есть passkey для этого сайта. Попробуйте войти.");
+                break;
+            case "NotSupportedError":
+                alert("Ваше устройство или браузер не поддерживает passkey");
+                break;
+            default:
+                alert("Ошибка создания passkey: " + err.message);
+        }
+        return false;
     }
-    return false;
-}
+    // Поддержка PRF. Отсутствие prf в ответе = браузер не знает расширения; enabled === false =
+    // аутентификатор его не поддерживает. Если enabled не указан — окончательно выяснится при
+    // первом getBioKeyFromUser(), который в этом случае сам отключит настройку.
+    const prfExt = cred.getClientExtensionResults().prf;
+    if (!prfExt || prfExt.enabled === false) {
+        console.warn("registerCredential(): PRF не поддерживается", prfExt);
+        alert("Ваше устройство или браузер не умеет получать ключ шифрования из биометрии (WebAuthn PRF), сохранить фразу на нём не получится");
+        return false;
+    }
+
     localStorageSet("credId", arrayBufferToBase64(cred.rawId));
     localStorageSet("salt", arrayBufferToBase64(salt));
     return arrayBufferToBase64(cred.rawId);
 }
 
+/**
+ * Запрашивает у пользователя биометрию и получает от аутентификатора 32 байта ключа.
+ *
+ * Ошибки НЕ показываются пользователю и не бросаются: сюда штатно попадают отмена
+ * подтверждения и ситуация, когда passkey был удалён из системы. Вызывающий код
+ * трактует false как «сохранённой фразой воспользоваться нельзя» и показывает обычную
+ * форму входа.
+ *
+ * @returns {Promise<ArrayBuffer|false>} Сырые байты ключа либо false.
+ */
 async function getBioKeyFromUser(){
     const credId = localStorageGet("credId");
     const salt = localStorageGet("salt");
@@ -3484,15 +5313,14 @@ async function getBioKeyFromUser(){
     try {
         assertion = await navigator.credentials.get({
             publicKey: {
-                challenge: await crypto.getRandomValues(new Uint8Array(32)),
+                challenge: crypto.getRandomValues(new Uint8Array(32)),
                 allowCredentials: [{
                     type: "public-key",
                     id: base64ToArrayBuffer(credId)
                 }],
                 userVerification: "required",
                 extensions: {
-                    prf: {eval: {first: base64ToArrayBuffer(salt)}},
-                    hmacCreateSecret: true
+                    prf: {eval: {first: base64ToArrayBuffer(salt)}}
                 }
             }
         });
@@ -3517,25 +5345,45 @@ async function getBioKeyFromUser(){
     }
 
     const ext = assertion.getClientExtensionResults();
-    let rawKey;
-    if (ext.prf?.results?.first) {
-        rawKey = ext.prf.results.first;                    // 32 байта
-    } else if (ext.hmacCreateSecret === true) {
-        rawKey = assertion.response.signature;             // тоже 32 байта
-    } else {
-        console.log("getBioKey: не удалось получить rawKey");
+    if (!ext.prf?.results?.first) {
+        // Биометрия подтверждена, но PRF не вернул ключ — устройство его не поддерживает
+        // (например, фраза была «сохранена» старым запасным путём через hmacCreateSecret).
+        // Повторять бессмысленно: отключаем настройку, чтобы не запрашивать биометрию впустую
+        // при каждом входе. Регистрация и сохранённая фраза удаляются.
+        console.warn("getBioKey: аутентификатор не вернул PRF, сохранение фразы отключено");
+        disableSavePassphrase();
+        alert("Ваше устройство или браузер не умеет получать ключ шифрования из биометрии (WebAuthn PRF). Сохранение секретной фразы отключено");
         return false;
     }
-    return rawKey; // БАЙТЫ!
+    return ext.prf.results.first; // 32 байта (ArrayBuffer)
 }
 
-async function updateSecretIcons(targetIds) {
-    const value = event.currentTarget.value; // функция вызывается через .addEventListener('input'
+/**
+ * Полностью отключает «Сохранить секретную фразу» на этом устройстве: снимает галочку,
+ * записывает настройку и удаляет сохранённую фразу и данные регистрации passkey.
+ * @returns {void}
+ */
+function disableSavePassphrase() {
+    settingSavePassphrase = '0';
+    localStorageSet('savePassphrase', '0');
+    localStorageRemove('encData');
+    localStorageRemove('credId');
+    localStorageRemove('salt');
+    const checkbox = document.getElementById('savePassphrase');
+    if (checkbox) checkbox.checked = false;
+}
 
+/**
+ * Пересчитывает и показывает иконки-«отпечаток» введённой фразы во всех указанных местах.
+ * @param {string|string[]} targetIds id элемента или список id для вывода иконок.
+ * @param {string} value Текущее значение поля ввода фразы.
+ * @returns {Promise<void>}
+ */
+async function updateSecretIcons(targetIds, value) {
     let icons = '';
     if (value) {
         const hash = await sha256(value);
-        icons = await sha256ToIcons(hash, 4);
+        icons = sha256ToIcons(hash, 4);
     }
 
     // Поддерживаем и строку, и массив
@@ -3548,9 +5396,27 @@ async function updateSecretIcons(targetIds) {
 }
 
 /**
- * Генерирует ключи из парольной фразы
- * @param passphrase
- * @returns {Promise<(string|CryptoKey|{encodeForIndex: function(*): Promise<string>, codesLen: number})[]>}
+ * Выводит из парольной фразы все ключевые сущности пользователя. Центральная функция
+ * всей схемы безопасности.
+ *
+ * Цепочка вычислений:
+ *   encryptionKey = PBKDF2(фраза, соль = sha256(фраза), 100 000 итераций)  — «корень»
+ *   h1 = sha256(encryptionKey) -> secretKey = последние 15 символов   (ключ подписи запросов)
+ *   h2 = sha256(h1)            -> aesSalt   = последние 15 символов   (соль для ключа AES)
+ *   h3 = sha256(h2)            -> login     = последние 15 символов   (идентификатор на сервере)
+ *   aesKey = PBKDF2(encryptionKey, aesSalt) ; ENC = makeEncState(encryptionKey)
+ *
+ * Ключевые следствия:
+ *  - логин и ключи ОДНОЗНАЧНО определяются фразой, поэтому сменить фразу, сохранив аккаунт,
+ *    невозможно: процедура «смены пароля» физически переносит данные в другой аккаунт;
+ *  - login выводится последним в цепочке, поэтому знание логина (он уходит на сервер)
+ *    не помогает восстановить ни ключ подписи, ни тем более ключ шифрования;
+ *  - любое изменение параметров этой функции сделает недоступными все существующие данные
+ *    всех пользователей.
+ *
+ * @param {string} passphrase Парольная фраза.
+ * @returns {Promise<[string, string, CryptoKey, {encodeForIndex: function(string): Promise<string>, codesLen: number}]>}
+ *          Кортеж [login, secretKey, aesKey, ENC].
  */
 async function genKeys(passphrase) {
     let encryptionKey = await deriveClientKeyHex(passphrase, await sha256(passphrase), 100000); // делаем "дорогим" прямой перебор
@@ -3600,7 +5466,7 @@ function updateElements(updates) {
 
             const el = document.getElementById(id);
             if (!el) {
-                console.warn(`batchUpdate: элемент #${id ? ' #' + id : ''} не найден`);
+                console.warn(`batchUpdate: элемент #${id} не найден`);
                 continue;
             }
 
@@ -3621,17 +5487,18 @@ function updateElements(updates) {
                 if (typeof path === 'string' && path.includes('.')) {
                     const parts = path.split('.');
                     let current = el;
+                    let resolved = true;
 
                     for (let i = 0; i < parts.length - 1; i++) {
                         current = current[parts[i]];
                         if (!current) {
                             console.warn(`batchUpdate: ошибка при установке ${path} у #${id}`);
-                            return false;
+                            resolved = false;
+                            break; // переходим к следующему элементу, а не выходим из всей функции
                         }
                     }
 
-                    current[parts[parts.length - 1]] = value;
-                    //continue;
+                    if (resolved) current[parts[parts.length - 1]] = value;
                 }
 
             } catch (err) {
@@ -3642,23 +5509,19 @@ function updateElements(updates) {
 }
 
 /**
- * Проверяет, не превысит ли JSON-пayload заданный лимит в байтах
- * @param {Object} payload - объект, который будет отправлен через JSON.stringify
- * @param {number} maxBytes - максимальный размер в байтах (например, 5 МБ = 5 * 1024 * 1024)
- * @returns {boolean} true — помещается, false — слишком большой
+ * Разворачивает составные теги перед записью в поисковый индекс.
+ *
+ * Кодировщик учитывает позицию символа в слове, поэтому найти «проект» внутри тега
+ * «работа_проект» невозможно. Решение: в индекс дополнительно кладутся все части
+ * составного тега как самостоятельные слова. Пользователь этих добавленных частей не
+ * видит — в зашифрованном поле rtags остаётся исходная строка.
+ *
+ * Вызывать ВЕЗДЕ, где строится индекс tags: форма редактирования, импорт JSON, смена
+ * парольной фразы (там индекс пересобирается из rtags, и без expandTags части теряются).
+ *
+ * @param {string} text Теги через запятую или пробел.
+ * @returns {string} Исходные теги плюс части составных, без дублей, через запятую.
  */
-function isPayloadTooLarge(payload, maxBytes = 4 * 1024 * 1024) {
-    try {
-        const jsonString = JSON.stringify(payload);
-        const byteLength = new TextEncoder().encode(jsonString).length;
-        return byteLength > maxBytes;
-    } catch (e) {
-        // Если что-то сломалось — лучше отправить и пусть сервер откажет
-        console.warn('Не удалось оценить размер payload', e);
-        return false;
-    }
-}
-
 function expandTags(text) {
     // Разбиваем по запятым и пробелам — универсально
     const tags = text
@@ -3682,6 +5545,12 @@ function expandTags(text) {
     return Array.from(result).join(', ');
 }
 
+/**
+ * Копирует текст элемента в буфер обмена и показывает всплывающую подсказку
+ * «скопировано» рядом с ним. Используется для быстрого копирования ID заметки.
+ * @param {Event} event Событие клика; обработчик должен быть навешан на сам элемент.
+ * @returns {void}
+ */
 function copyText(event) {
     const el = event.currentTarget; // элемент, на котором висит обработчик
     const text = el.textContent.trim();
@@ -3708,7 +5577,476 @@ function copyText(event) {
 }
 
 
+/**
+ * Перенабирает текст в другой раскладке клавиатуры (стандартные английская QWERTY и
+ * русская ЙЦУКЕН): возвращает то, что получилось бы, если нажимать те же клавиши в другой
+ * раскладке. Например, "ghbdtn" -> "привет", "руддщ" -> "hello", "[kt," -> "хлеб".
+ *
+ * Направление выбирается по преобладающему алфавиту: если кириллических букв больше,
+ * чем латинских, — русская -> английская, иначе английская -> русская. Символы, которых
+ * нет в исходной раскладке (цифры, пробелы, "+", "-", буквы другого алфавита), остаются
+ * как есть, поэтому операторы BOOLEAN MODE в начале слов не страдают.
+ *
+ * Учитываются и Shift-символы, которые в раскладках различаются:
+ * @ <-> ", # <-> №, $ <-> ;, ^ <-> :, & <-> ?, | <-> /.
+ *
+ * @param {string} text Исходный текст.
+ * @returns {string} Текст в другой раскладке.
+ */
+function switchKeyboardLayout(text) {
+    // Строки сопоставлены посимвольно: одна и та же клавиша в обеих раскладках.
+    const en = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./" +
+        '~QWERTYUIOP{}ASDFGHJKL:"ZXCVBNM<>?' +
+        '@#$^&|';
+    const ru = 'ёйцукенгшщзхъфывапролджэячсмитьбю.' +
+        'ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,' +
+        '"№;:?/';
+
+    const str = String(text);
+    const cyr = (str.match(/[а-яё]/gi) || []).length;
+    const lat = (str.match(/[a-z]/gi) || []).length;
+    const [from, to] = (cyr > lat) ? [ru, en] : [en, ru];
+
+    const map = new Map();
+    for (let i = 0; i < from.length; i++) map.set(from[i], to[i]);
+
+    let out = '';
+    for (const ch of str) out += map.has(ch) ? map.get(ch) : ch;
+    return out;
+}
 
 
+// =============================================================================================
+// ==== АППАРАТНЫЕ КЛЮЧИ FIDO2 / YubiKey (WebAuthn PRF) — вход без ввода секретной фразы ========
+// =============================================================================================
+// Идея. Модель аккаунта не меняется: всё по-прежнему выводится из парольной фразы P
+// (genKeys). Аппаратный ключ лишь ХРАНИТ P в зашифрованном виде и позволяет достать её
+// на любом устройстве.
+//
+// Ключ умеет одну нужную нам операцию — PRF (на уровне CTAP: hmac-secret): на одну и ту же
+// «соль» он всегда возвращает одни и те же 32 байта R, вычисленные из секрета, который
+// никогда не покидает ключ. Соль у нас фиксированная (FIDO_PRF_SALT_LABEL), поэтому на
+// любом устройстве один и тот же ключ даёт один и тот же R. Из R через HKDF выводятся:
+//   fidoId  — 64 hex, «номер коробки»; его можно показывать серверу;
+//   wrapKey — AES-GCM 256, им зашифрована P; не покидает браузер.
+// На сервере (таблица fido_keys) лежит wrapped = AES-GCM(wrapKey, P) под номером fidoId.
+//
+// Привязка: create() → get() (PRF) → fidoId, wrapKey → fido_add(fidoId, wrapped, ...).
+// Вход:     get() без allowCredentials (ключ discoverable) → R → fidoId, wrapKey →
+//           fido_fetch(fidoId) (анонимно) → расшифровка wrapped → P → обычный doLogin(P).
+// У каждого физического ключа свой секрет, а значит свои R, fidoId и wrapKey: ключей можно
+// привязать несколько, в каждой «коробке» лежит одна и та же P.
+//
+// Важно:
+//  - userVerification: 'required' везде. У hmac-secret РАЗНЫЕ секреты для входа с PIN и без
+//    него — смешение режимов дало бы другой R, и ключ «перестал бы подходить»;
+//  - подписи WebAuthn (assertion/attestation) здесь не проверяются и не нужны: безопасность
+//    держится на секретности R, а не на подписи;
+//  - rp.id = текущий домен: ключ, привязанный на одном адресе клиента, на другом не найдётся;
+//  - если сменить FIDO_PRF_SALT_LABEL или строки info в HKDF, все привязанные ключи
+//    перестанут работать. Менять только вместе с миграцией (новая версия «v2»).
 
+/** Метка, из которой получается фиксированная соль PRF. НЕ МЕНЯТЬ (см. выше). */
+const FIDO_PRF_SALT_LABEL = 'smemo/fido/prf/v1';
 
+/**
+ * Есть ли в браузере WebAuthn вообще. Поддержку именно PRF так заранее не узнать —
+ * она выясняется при первом обращении к ключу.
+ * @returns {boolean}
+ */
+function fidoIsSupported() {
+    return !!(window.isSecureContext && window.PublicKeyCredential && navigator.credentials);
+}
+
+/**
+ * Фиксированная соль для PRF: sha256 от {@link FIDO_PRF_SALT_LABEL}.
+ * @returns {Promise<Uint8Array>} 32 байта.
+ */
+async function fidoPrfSalt() {
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(FIDO_PRF_SALT_LABEL)));
+}
+
+/**
+ * Выводит из ответа PRF идентификатор «коробки» и ключ её шифрования.
+ * Оба значения независимы: по fidoId нельзя восстановить ни R, ни wrapKey.
+ * @param {ArrayBuffer|Uint8Array} prfOutput 32 байта ответа PRF.
+ * @returns {Promise<{fidoId: string, wrapKey: CryptoKey}>}
+ */
+async function fidoDeriveKeys(prfOutput) {
+    const enc = new TextEncoder();
+    const ikm = await crypto.subtle.importKey('raw', prfOutput, 'HKDF', false, ['deriveBits', 'deriveKey']);
+    const salt = new Uint8Array(0);
+    const idBits = await crypto.subtle.deriveBits(
+        {name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('smemo/fido/id/v1')}, ikm, 256);
+    const wrapKey = await crypto.subtle.deriveKey(
+        {name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('smemo/fido/wrap/v1')}, ikm,
+        {name: 'AES-GCM', length: 256}, false, ['encrypt', 'decrypt']);
+    return {fidoId: bytesToHex(idBits), wrapKey};
+}
+
+/**
+ * Запрашивает у ключа подтверждение (PIN + касание) и ответ PRF на фиксированную соль.
+ * Исключения navigator.credentials.get() пробрасываются вызывающему.
+ * @param {ArrayBuffer|null} [credId] Конкретная регистрация (при привязке или повторном
+ *        адресном запросе). Без неё браузер сам ищет на ключе discoverable-регистрацию
+ *        для этого сайта (при входе) и при нескольких — предлагает выбрать.
+ * @returns {Promise<{prf: ArrayBuffer|null, rawId: ArrayBuffer}>} 32 байта ответа PRF
+ *          (null, если ключ/браузер его не вернул) и id выбранной регистрации.
+ */
+async function fidoGetPrf(credId = null) {
+    const publicKey = {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rpId: location.hostname,
+        userVerification: 'required',
+        timeout: 120000,
+        hints: ['security-key'],
+        extensions: {prf: {eval: {first: await fidoPrfSalt()}}}
+    };
+    if (credId) publicKey.allowCredentials = [{type: 'public-key', id: credId}];
+
+    const assertion = await navigator.credentials.get({publicKey});
+    return {
+        prf: assertion.getClientExtensionResults().prf?.results?.first || null,
+        rawId: assertion.rawId
+    };
+}
+
+/**
+ * Понятное сообщение для ошибок WebAuthn.
+ * @param {Error} err
+ * @returns {string}
+ */
+function fidoErrorMessage(err) {
+    switch (err && err.name) {
+        case 'NotAllowedError':
+            return 'Операция отменена, истекло время ожидания или на ключе нет подходящей регистрации для этого сайта';
+        case 'InvalidStateError':
+            return 'Этот ключ уже привязан к вашему аккаунту';
+        case 'NotSupportedError':
+            return 'Ваш браузер или ключ не поддерживает нужные функции (нужен ключ FIDO2 с установленным PIN)';
+        case 'SecurityError':
+            return 'Браузер запретил операцию для этого адреса (нужен HTTPS и корректный домен)';
+        default:
+            return 'Ошибка ключа безопасности: ' + (err && err.message ? err.message : err);
+    }
+}
+
+/**
+ * Вход по аппаратному ключу: достаёт парольную фразу из «коробки» на сервере и выполняет
+ * обычный {@link doLogin}. Работает на любом устройстве — заранее ничего хранить не нужно.
+ * @param {Event} [e]
+ * @returns {Promise<void>}
+ */
+async function fidoLogin(e) {
+    if (e) e.preventDefault();
+    if (!fidoIsSupported()) {
+        alert('Ваш браузер не поддерживает вход по ключу безопасности (WebAuthn). Нужен современный браузер и HTTPS');
+        return;
+    }
+
+    let prf, rawId;
+    try {
+        ({prf, rawId} = await fidoGetPrf());
+    } catch (err) {
+        console.warn('fidoLogin:', err.name, err.message);
+        alert(fidoErrorMessage(err));
+        return;
+    }
+
+    // Если на ключе несколько регистраций для этого сайта, некоторые платформы (iOS/WebKit)
+    // перебирают их через getNextAssertion и отдают выход hmac-secret только для первой
+    // (YubiKey возвращает регистрации от новой к старой — поэтому «работает только последний
+    // привязанный аккаунт»). Выбранную пользователем регистрацию мы знаем по rawId, так что
+    // запрашиваем PRF повторно адресно, через allowCredentials: без перебора hmac-secret
+    // приходит всегда. Цена — второе касание ключа, и только в этом случае.
+    if (!prf && rawId) {
+        console.warn('fidoLogin: в ответе нет PRF, повторяем запрос адресно для выбранной регистрации');
+        try {
+            ({prf} = await fidoGetPrf(rawId));
+        } catch (err) {
+            console.warn('fidoLogin (повтор):', err.name, err.message);
+            alert(fidoErrorMessage(err));
+            return;
+        }
+    }
+    if (!prf) {
+        alert('Ключ или браузер не поддерживает получение ключа шифрования (расширение PRF / hmac-secret). Войдите по секретной фразе');
+        return;
+    }
+
+    const {fidoId, wrapKey} = await fidoDeriveKeys(prf);
+    const server = selectApiServer.value;
+    // Анонимная операция: логина ещё нет, сервер подпись не проверяет
+    const res = await sendRequest('fido_fetch', {fido_id: fidoId}, server, '', '');
+    if (!res || typeof res !== 'object' || res.ok !== true || !res.blob) {
+        if (res && res.error === 'not_found') {
+            alert('Этот ключ не привязан ни к одному аккаунту на выбранном сервере.\n\nВойдите по секретной фразе и привяжите ключ в настройках («Ключи безопасности»). Если ключ привязан недавно на основном сервере — резервный получит его после синхронизации');
+        } else if (res && res.error === 'unknown_operation') {
+            alert('Выбранный сервер не поддерживает вход по ключу безопасности (устаревшая версия API)');
+        } else {
+            showError('Вход по ключу', res);
+        }
+        return;
+    }
+
+    const passphrase = await decryptText(res.blob, wrapKey);
+    if (passphrase === '[Corrupted data]' || passphrase === '[Corrupted data / invalid key]' || !passphrase) {
+        alert('Не удалось расшифровать сохранённую фразу этим ключом. Войдите по секретной фразе и привяжите ключ заново');
+        return;
+    }
+
+    // Дальше — как автологин из сохранённой фразы: подставляем фразу в форму (для иконок,
+    // смены фразы и привязки новых ключей) и выполняем обычный вход.
+    document.getElementById('passphrase').value = passphrase;
+    document.getElementById('passphrase').dispatchEvent(new Event('input', {bubbles: true}));
+    evaluatePassphrase('passphrase', 'progress');
+    await doLogin(passphrase, false, {skipScoreCheck: true});
+}
+
+/**
+ * Показывает форму управления ключами и загружает их список.
+ * @param {Event} [e]
+ * @returns {Promise<void>}
+ */
+async function showFidoArea(e) {
+    if (e) e.preventDefault();
+    if (!isLoggedIn || !login) {
+        alert(messagePleaseLoginFirst);
+        return;
+    }
+    switchTo('fidoArea');
+    document.getElementById('doFidoAddBtn').disabled = !fidoIsSupported();
+    updateElements([['fidoStatus', 'textContent', fidoIsSupported() ? '' : 'Этот браузер не поддерживает WebAuthn — привязать ключ здесь не получится']]);
+    await fidoRenderList();
+}
+
+/**
+ * Загружает и выводит список привязанных ключей. Названия расшифровываются ключом аккаунта
+ * и вставляются через textContent (недоверенные данные).
+ * @returns {Promise<Array<{fido_id: string, cred_id: string}>|false>} Список ключей или false при ошибке.
+ */
+async function fidoRenderList() {
+    const box = document.getElementById('fidoList');
+    box.textContent = 'Загрузка списка ключей...';
+
+    const res = await sendRequest('fido_list', {}, apiUrl, login, secretKey);
+    box.textContent = '';
+    if (!res || typeof res !== 'object' || res.ok !== true || !Array.isArray(res.keys)) {
+        if (res && res.error === 'unknown_operation') {
+            box.textContent = 'Сервер не поддерживает ключи безопасности (устаревшая версия API)';
+        } else {
+            showError('Ключи безопасности', res);
+        }
+        return false;
+    }
+
+    if (!res.keys.length) {
+        const empty = document.createElement('div');
+        empty.className = 'note';
+        empty.textContent = 'Ключи ещё не привязаны';
+        box.appendChild(empty);
+        return res.keys;
+    }
+
+    for (const k of res.keys) {
+        let name = await decryptText(k.name, aesKey);
+        if (name === '[Corrupted data]' || name === '[Corrupted data / invalid key]') name = 'Без названия';
+
+        const div = document.createElement('div');
+        div.className = 'note';
+
+        const title = document.createElement('b');
+        title.textContent = '🔑 ' + name;
+        div.appendChild(title);
+
+        const info = document.createElement('div');
+        info.className = 'description';
+        const added = String(k.date_created || '').slice(0, 16);
+        const used = k.last_used ? String(k.last_used).slice(0, 16) : 'ещё не использовался';
+        info.textContent = `Привязан: ${added}, последний вход: ${used}`;
+        div.appendChild(info);
+
+        const del = document.createElement('a');
+        del.href = '#';
+        del.className = 'action-link color-red';
+        del.textContent = 'Отвязать';
+        del.addEventListener('click', async (ev) => {
+            ev.preventDefault();
+            if (!confirm(`Отвязать ключ «${name}»?\n\nВойти этим ключом больше не получится (до повторной привязки)`)) return;
+            const r = await sendRequest('fido_del', {fido_id: k.fido_id}, apiUrl, login, secretKey);
+            if (r && r.ok === true) {
+                updateElements([['fidoStatus', 'textContent', `Ключ «${name}» отвязан`]]);
+                await fidoRenderList();
+            } else {
+                showError('Отвязка ключа', r);
+            }
+        });
+        div.appendChild(del);
+        box.appendChild(div);
+    }
+    return res.keys;
+}
+
+/**
+ * Привязывает новый аппаратный ключ к текущему аккаунту.
+ *
+ * Шаги: создаём на ключе discoverable-регистрацию с PRF (первое касание), затем получаем
+ * ответ PRF отдельным get() (второе касание) — именно тем же способом, что и при входе,
+ * поэтому значение гарантированно совпадёт. Ответ PRF, который часть ключей умеет отдать
+ * уже при создании, намеренно не используется: его совпадение с ответом при входе
+ * не гарантируется всеми реализациями.
+ *
+ * @param {Event} [e]
+ * @returns {Promise<void>}
+ */
+async function fidoAddKey(e) {
+    if (e) e.preventDefault();
+    if (!isLoggedIn || !login) {
+        alert(messagePleaseLoginFirst);
+        return;
+    }
+    if (!fidoIsSupported()) {
+        alert('Ваш браузер не поддерживает WebAuthn');
+        return;
+    }
+
+    // Резервные серверы перезаписываются синхронизацией с основного — привязка там пропадёт
+    const serverOption = [...selectApiServer.options].find(o => o.value === apiUrl);
+    if (serverOption && serverOption.getAttribute('data-type') !== 'master') {
+        alert('Привязывать ключи можно только на основном сервере: резервные серверы получают их при синхронизации');
+        return;
+    }
+
+    const status = (text) => updateElements([['fidoStatus', 'textContent', text]]);
+    const btn = document.getElementById('doFidoAddBtn');
+
+    // В «коробку» кладётся фраза из поля ввода. Убедимся, что это именно фраза текущего
+    // аккаунта (поле могли изменить после входа), иначе ключ будет открывать чужой аккаунт.
+    const passphrase = document.getElementById('passphrase').value;
+    status('Проверка секретной фразы...');
+    if (!passphrase || (await genKeys(passphrase))[0] !== login) {
+        status('');
+        alert('Фраза в поле ввода не совпадает с текущим аккаунтом. Выполните вход заново и повторите привязку');
+        return;
+    }
+
+    let label = document.getElementById('fidoName').value.trim().slice(0, 60);
+    if (!label) label = 'Ключ от ' + new Date().toLocaleDateString();
+
+    // Уже привязанные ключи — чтобы браузер не дал привязать тот же ключ повторно
+    status('Загрузка списка ключей...');
+    const listRes = await sendRequest('fido_list', {}, apiUrl, login, secretKey);
+    if (!listRes || listRes.ok !== true || !Array.isArray(listRes.keys)) {
+        status('');
+        showError('Ключи безопасности', listRes);
+        return;
+    }
+    if (listRes.max && listRes.keys.length >= listRes.max) {
+        status('');
+        alert(`Достигнут предел: к аккаунту можно привязать не более ${listRes.max} ключей. Отвяжите ненужные`);
+        return;
+    }
+    const excludeCredentials = [];
+    for (const k of listRes.keys) {
+        try {
+            if (k.cred_id) excludeCredentials.push({type: 'public-key', id: base64ToArrayBuffer(k.cred_id)});
+        } catch (err) { /* повреждённый cred_id просто пропускаем */ }
+    }
+
+    btn.disabled = true;
+    try {
+        // Шаг 1: регистрация на ключе
+        status('Шаг 1 из 2: вставьте ключ, введите его PIN и коснитесь ключа...');
+        let cred;
+        try {
+            cred = await navigator.credentials.create({
+                publicKey: {
+                    challenge: crypto.getRandomValues(new Uint8Array(32)),
+                    rp: {name: 'SMemo Service', id: location.hostname},
+                    user: {
+                        id: crypto.getRandomValues(new Uint8Array(16)),
+                        name: 'SMemo: ' + label,
+                        displayName: 'SMemo: ' + label
+                    },
+                    pubKeyCredParams: [
+                        {alg: -8, type: 'public-key'},   // EdDSA
+                        {alg: -7, type: 'public-key'},   // ES256
+                        {alg: -257, type: 'public-key'}, // RS256
+                    ],
+                    authenticatorSelection: {
+                        authenticatorAttachment: 'cross-platform',
+                        residentKey: 'required',
+                        requireResidentKey: true,
+                        userVerification: 'required'
+                    },
+                    hints: ['security-key'],
+                    excludeCredentials,
+                    attestation: 'none',
+                    timeout: 120000,
+                    extensions: {prf: {}}
+                }
+            });
+        } catch (err) {
+            console.warn('fidoAddKey create:', err.name, err.message);
+            status('');
+            alert(fidoErrorMessage(err));
+            return;
+        }
+
+        const prfExt = cred.getClientExtensionResults().prf;
+        if (!prfExt || prfExt.enabled === false) {
+            status('');
+            alert('Этот ключ или браузер не поддерживает расширение PRF (hmac-secret), привязка невозможна.\n\nНа ключе осталась неиспользуемая запись «SMemo» — её можно удалить в менеджере ключей (например, Yubico Authenticator)');
+            return;
+        }
+
+        // Шаг 2: ответ PRF — тем же способом, что и при входе
+        status('Шаг 2 из 2: подтвердите ещё раз (PIN и касание), чтобы получить ключ шифрования...');
+        let prf;
+        try {
+            ({prf} = await fidoGetPrf(cred.rawId));
+        } catch (err) {
+            console.warn('fidoAddKey get:', err.name, err.message);
+            status('');
+            alert(fidoErrorMessage(err));
+            return;
+        }
+        if (!prf) {
+            status('');
+            alert('Ключ не вернул ответ PRF, привязка невозможна');
+            return;
+        }
+
+        status('Сохранение...');
+        const {fidoId, wrapKey} = await fidoDeriveKeys(prf);
+        const fidoBlob = await encryptText(passphrase, wrapKey);
+        if (fidoBlob.length > 4096) {
+            status('');
+            alert('Секретная фраза слишком длинная для хранения на ключе');
+            return;
+        }
+        const res = await sendRequest('fido_add', {
+            fido_id: fidoId,
+            fido_blob: fidoBlob,
+            fido_cred: arrayBufferToBase64(cred.rawId),
+            fido_name: await encryptText(label, aesKey)
+        }, apiUrl, login, secretKey);
+
+        if (res && res.ok === true) {
+            document.getElementById('fidoName').value = '';
+            status(`Ключ «${label}» привязан. Проверьте вход: «Logout», затем «Войти с ключом безопасности»`);
+            await fidoRenderList();
+        } else if (res && res.error === 'already_exists') {
+            status('');
+            alert('Этот ключ уже привязан');
+        } else if (res && res.error === 'limit_exceeded') {
+            status('');
+            alert('Достигнут предел количества ключей для аккаунта');
+        } else {
+            status('');
+            showError('Привязка ключа', res);
+        }
+    } finally {
+        btn.disabled = false;
+    }
+}
